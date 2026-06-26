@@ -7,7 +7,12 @@ import { parseSource, getOwnerRepo } from './source-parser.ts';
 import { cloneRepo, cleanupTempDir } from './git.ts';
 import { discoverSkills, filterSkills, getSkillDisplayName } from './skills.ts';
 import { wellKnownProvider, type WellKnownSkill } from './providers/wellknown.ts';
-import { installSkillForAgent, installBlobSkillForAgent, type InstallMode } from './installer.ts';
+import {
+  installSkillForAgent,
+  installBlobSkillForAgent,
+  installWellKnownSkillForAgent,
+  type InstallMode,
+} from './installer.ts';
 import { addSkillToLock, getGitHubToken } from './skill-lock.ts';
 import { addSkillToLocalLock, computeSkillFolderHash } from './local-lock.ts';
 import {
@@ -334,6 +339,91 @@ export async function installGitSkills(
           },
           cwd
         );
+      } catch {
+        // Don't fail installation if lock file update fails
+      }
+    }
+  }
+
+  return { results, skillFiles };
+}
+
+export interface InstallWellKnownArgs {
+  skills: WellKnownSkill[];
+  agents: AgentType[];
+  sourceIdentifier: string;
+  global?: boolean;
+  cwd?: string;
+  mode?: InstallMode;
+}
+
+export async function installWellKnownSkills(
+  args: InstallWellKnownArgs
+): Promise<{ results: CoreInstallResult[]; skillFiles: Record<string, string> }> {
+  const {
+    skills: selectedSkills,
+    agents: targetAgents,
+    sourceIdentifier,
+    global: installGlobally = false,
+    cwd = process.cwd(),
+    mode: installMode = 'symlink',
+  } = args;
+
+  const results: CoreInstallResult[] = [];
+  for (const skill of selectedSkills) {
+    for (const agent of targetAgents) {
+      const result = await installWellKnownSkillForAgent(skill, agent, {
+        global: installGlobally,
+        mode: installMode,
+      });
+      results.push({
+        skill: skill.installName,
+        agent: agents[agent].displayName,
+        agentType: agent,
+        ...result,
+      });
+    }
+  }
+
+  const successful = results.filter((r) => r.success);
+
+  const skillFiles: Record<string, string> = {};
+  for (const skill of selectedSkills) {
+    skillFiles[skill.installName] = skill.sourceUrl;
+  }
+
+  if (successful.length > 0 && installGlobally) {
+    const successfulSkillNames = new Set(successful.map((r) => r.skill));
+    for (const skill of selectedSkills) {
+      if (!successfulSkillNames.has(skill.installName)) continue;
+      try {
+        await addSkillToLock(skill.installName, {
+          source: sourceIdentifier,
+          sourceType: 'well-known',
+          sourceUrl: skill.sourceUrl,
+          skillFolderHash: '',
+        });
+      } catch {
+        // Don't fail installation if lock file update fails
+      }
+    }
+  }
+
+  if (successful.length > 0 && !installGlobally) {
+    const successfulSkillNames = new Set(successful.map((r) => r.skill));
+    for (const skill of selectedSkills) {
+      if (!successfulSkillNames.has(skill.installName)) continue;
+      try {
+        const matchingResult = successful.find((r) => r.skill === skill.installName);
+        const installDir = matchingResult?.canonicalPath || matchingResult?.path;
+        if (installDir) {
+          const computedHash = await computeSkillFolderHash(installDir);
+          await addSkillToLocalLock(
+            skill.installName,
+            { source: sourceIdentifier, sourceType: 'well-known', computedHash },
+            cwd
+          );
+        }
       } catch {
         // Don't fail installation if lock file update fails
       }

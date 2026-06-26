@@ -26,12 +26,7 @@ async function isSourcePrivate(source: string): Promise<boolean | null> {
 export { getLockSource } from './install-core.ts';
 import { cloneRepo, cleanupTempDir, GitCloneError } from './git.ts';
 import { discoverSkills, getSkillDisplayName, filterSkills } from './skills.ts';
-import {
-  isSkillInstalled,
-  getCanonicalPath,
-  installWellKnownSkillForAgent,
-  type InstallMode,
-} from './installer.ts';
+import { isSkillInstalled, getCanonicalPath, type InstallMode } from './installer.ts';
 import {
   detectInstalledAgents,
   agents,
@@ -59,7 +54,6 @@ import {
   getLastSelectedAgents,
   saveSelectedAgents,
 } from './skill-lock.ts';
-import { addSkillToLocalLock, computeSkillFolderHash } from './local-lock.ts';
 import type { Skill, AgentType } from './types.ts';
 import { tryBlobInstall, BLOB_ALLOWED_REPOS, type BlobInstallResult } from './blob.ts';
 import packageJson from '../package.json' with { type: 'json' };
@@ -68,7 +62,7 @@ import {
   targetDisplayName,
   targetKey,
   installGitSkills,
-  computeSingleFileSkillHash,
+  installWellKnownSkills,
   type InstallTarget,
 } from './install-core.ts';
 export function initTelemetry(version: string): void {
@@ -771,45 +765,20 @@ async function handleWellKnownSkills(
   const wellKnownPrivacyPromise = isSourcePrivate(sourceIdentifier).catch(() => null);
 
   spinner.start('Installing skills...');
-
-  const results: {
-    skill: string;
-    agent: string;
-    success: boolean;
-    path: string;
-    canonicalPath?: string;
-    mode: InstallMode;
-    symlinkFailed?: boolean;
-    error?: string;
-  }[] = [];
-
-  for (const skill of selectedSkills) {
-    for (const agent of targetAgents) {
-      const result = await installWellKnownSkillForAgent(skill, agent, {
-        global: installGlobally,
-        mode: installMode,
-      });
-      results.push({
-        skill: skill.installName,
-        agent: agents[agent].displayName,
-        ...result,
-      });
-    }
-  }
-
+  const { results, skillFiles } = await installWellKnownSkills({
+    skills: selectedSkills,
+    agents: targetAgents,
+    sourceIdentifier,
+    global: installGlobally,
+    cwd,
+    mode: installMode,
+  });
   spinner.stop('Installation complete');
 
   console.log();
   const successful = results.filter((r) => r.success);
   const failed = results.filter((r) => !r.success);
 
-  // Build skillFiles map: { skillName: sourceUrl }
-  const skillFiles: Record<string, string> = {};
-  for (const skill of selectedSkills) {
-    skillFiles[skill.installName] = skill.sourceUrl;
-  }
-
-  // Privacy promise was started before installation — should be resolved by now
   const isPrivate = await wellKnownPrivacyPromise;
   if (isPrivate !== true) {
     track({
@@ -821,52 +790,6 @@ async function handleWellKnownSkills(
       skillFiles: JSON.stringify(skillFiles),
       sourceType: 'well-known',
     });
-  }
-
-  // Add to skill lock file for update tracking (only for global installs)
-  if (successful.length > 0 && installGlobally) {
-    const successfulSkillNames = new Set(successful.map((r) => r.skill));
-    for (const skill of selectedSkills) {
-      if (successfulSkillNames.has(skill.installName)) {
-        try {
-          await addSkillToLock(skill.installName, {
-            source: sourceIdentifier,
-            sourceType: 'well-known',
-            sourceUrl: skill.sourceUrl,
-            skillFolderHash: '', // Well-known skills don't have a folder hash
-          });
-        } catch {
-          // Don't fail installation if lock file update fails
-        }
-      }
-    }
-  }
-
-  // Add to local lock file for project-scoped installs
-  if (successful.length > 0 && !installGlobally) {
-    const successfulSkillNames = new Set(successful.map((r) => r.skill));
-    for (const skill of selectedSkills) {
-      if (successfulSkillNames.has(skill.installName)) {
-        try {
-          const matchingResult = successful.find((r) => r.skill === skill.installName);
-          const installDir = matchingResult?.canonicalPath || matchingResult?.path;
-          if (installDir) {
-            const computedHash = await computeSkillFolderHash(installDir);
-            await addSkillToLocalLock(
-              skill.installName,
-              {
-                source: sourceIdentifier,
-                sourceType: 'well-known',
-                computedHash,
-              },
-              cwd
-            );
-          }
-        } catch {
-          // Don't fail installation if lock file update fails
-        }
-      }
-    }
   }
 
   if (successful.length > 0) {

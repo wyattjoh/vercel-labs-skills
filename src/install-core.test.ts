@@ -2,9 +2,15 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { existsSync, rmSync, mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { resolveSkills, installGitSkills, buildInstallTargets } from './install-core.ts';
+import {
+  resolveSkills,
+  installGitSkills,
+  installWellKnownSkills,
+  buildInstallTargets,
+} from './install-core.ts';
 import { parseSource } from './source-parser.ts';
 import { discoverSkills } from './skills.ts';
+import type { WellKnownSkill } from './providers/wellknown.ts';
 
 function writeSkill(dir: string, name: string, description: string): void {
   mkdirSync(dir, { recursive: true });
@@ -67,6 +73,39 @@ it('installs a local skill (copy mode) and records a project lock entry', async 
     expect(results.every((r) => r.success)).toBe(true);
     // skills-lock.json for the project scope is written under dest.
     expect(existsSync(join(dest, 'skills-lock.json'))).toBe(true);
+  } finally {
+    if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
+  }
+});
+
+it('installs a well-known skill (copy mode)', async () => {
+  const testDir = join(
+    tmpdir(),
+    `skills-core-wk-test-${Date.now()}-${Math.random().toString(36).slice(2)}`
+  );
+  mkdirSync(testDir, { recursive: true });
+
+  try {
+    const dest = join(testDir, 'wk-project');
+    mkdirSync(dest, { recursive: true });
+    const skill: WellKnownSkill = {
+      name: 'delta',
+      description: 'WK skill',
+      content: `---\nname: delta\ndescription: WK skill\n---\n\n# delta\n`,
+      installName: 'delta',
+      sourceUrl: 'https://example.com/.well-known/agent-skills/delta',
+      files: new Map([['SKILL.md', `---\nname: delta\ndescription: WK skill\n---\n`]]),
+      indexEntry: { name: 'delta', description: 'WK skill', files: ['SKILL.md'] },
+    } as WellKnownSkill;
+
+    const { results } = await installWellKnownSkills({
+      skills: [skill],
+      agents: ['claude-code'],
+      sourceIdentifier: 'example.com',
+      cwd: dest,
+      mode: 'copy',
+    });
+    expect(results.every((r) => r.success)).toBe(true);
   } finally {
     if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
   }
