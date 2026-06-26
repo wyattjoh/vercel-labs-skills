@@ -220,17 +220,18 @@ export async function installGitSkills(
         result = await installBlobSkillForAgent(
           { installName: blobSkill.name, files: blobSkill.files },
           agent,
-          { global: installGlobally, mode: installMode, eveSubagent: subagent }
+          { global: installGlobally, cwd, mode: installMode, eveSubagent: subagent }
         );
       } else if (tempDir && skill.path === tempDir && skill.rawContent) {
         result = await installBlobSkillForAgent(
           { installName: skill.name, files: [{ path: 'SKILL.md', contents: skill.rawContent }] },
           agent,
-          { global: installGlobally, mode: installMode }
+          { global: installGlobally, cwd, mode: installMode }
         );
       } else {
         result = await installSkillForAgent(skill, agent, {
           global: installGlobally,
+          cwd,
           mode: installMode,
           eveSubagent: subagent,
         });
@@ -374,6 +375,7 @@ export async function installWellKnownSkills(
     for (const agent of targetAgents) {
       const result = await installWellKnownSkillForAgent(skill, agent, {
         global: installGlobally,
+        cwd,
         mode: installMode,
       });
       results.push({
