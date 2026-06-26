@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { existsSync, rmSync, mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { resolve } from './api.ts';
+import { resolve, install } from './api.ts';
 
 function writeSkill(dir: string, name: string, description: string): void {
   mkdirSync(dir, { recursive: true });
@@ -40,5 +40,68 @@ describe('resolve', () => {
     expect(alpha.subpath).toBe('skills/alpha');
     // Descriptor must survive JSON round-trip (no live handles).
     expect(JSON.parse(JSON.stringify(alpha))).toEqual(alpha);
+  });
+});
+
+describe('install', () => {
+  let srcDir: string;
+  let destDir: string;
+
+  beforeEach(() => {
+    srcDir = join(tmpdir(), `skills-src-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    destDir = join(tmpdir(), `skills-dest-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    mkdirSync(srcDir, { recursive: true });
+    mkdirSync(destDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    for (const d of [srcDir, destDir]) {
+      if (existsSync(d)) rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  it('installs resolved skills into a project and records a lock', async () => {
+    writeSkill(join(srcDir, 'skills', 'alpha'), 'alpha', 'First skill');
+    const resolved = await resolve(srcDir);
+
+    const report = await install({
+      skills: resolved,
+      agents: ['claude-code'],
+      cwd: destDir,
+      mode: 'copy',
+    });
+
+    expect(report.skills).toHaveLength(1);
+    expect(report.results.length).toBeGreaterThan(0);
+    expect(report.results.every((r) => r.success)).toBe(true);
+    expect(report.results[0]!.agent).toBe('claude-code');
+    expect(existsSync(join(destDir, 'skills-lock.json'))).toBe(true);
+  });
+
+  it('is idempotent: re-installing the same skill overwrites without error', async () => {
+    writeSkill(join(srcDir, 'skills', 'alpha'), 'alpha', 'First skill');
+    const resolved = await resolve(srcDir);
+    await install({ skills: resolved, agents: ['claude-code'], cwd: destDir, mode: 'copy' });
+    const report = await install({
+      skills: resolved,
+      agents: ['claude-code'],
+      cwd: destDir,
+      mode: 'copy',
+    });
+    expect(report.results.every((r) => r.success)).toBe(true);
+  });
+
+  it('reports a failed entry when an agent has no global directory', async () => {
+    writeSkill(join(srcDir, 'skills', 'alpha'), 'alpha', 'First skill');
+    const resolved = await resolve(srcDir);
+    // eve has globalSkillsDir: undefined, so a global install produces a failure result entry.
+    const report = await install({
+      skills: resolved,
+      agents: ['eve'],
+      global: true,
+      cwd: destDir,
+      mode: 'copy',
+    });
+    expect(report.results.some((r) => !r.success && r.error)).toBe(true);
   });
 });
