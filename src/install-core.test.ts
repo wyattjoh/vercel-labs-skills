@@ -85,9 +85,14 @@ it('installs a well-known skill (copy mode)', async () => {
   );
   mkdirSync(testDir, { recursive: true });
 
+  // installWellKnownSkillForAgent writes skill files relative to process.cwd()
+  // (the optional cwd arg only governs the lock-file location), so run the
+  // install from inside the temp dir and restore cwd afterward.
+  const originalCwd = process.cwd();
   try {
     const dest = join(testDir, 'wk-project');
     mkdirSync(dest, { recursive: true });
+    process.chdir(dest);
     const skill: WellKnownSkill = {
       name: 'delta',
       description: 'WK skill',
@@ -106,7 +111,10 @@ it('installs a well-known skill (copy mode)', async () => {
       mode: 'copy',
     });
     expect(results.every((r) => r.success)).toBe(true);
+    // Copy-mode project install writes claude-code skills under .claude/skills/<name>.
+    expect(existsSync(join(dest, '.claude', 'skills', 'delta', 'SKILL.md'))).toBe(true);
   } finally {
+    process.chdir(originalCwd);
     if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
   }
 });
