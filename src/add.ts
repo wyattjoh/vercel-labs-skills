@@ -79,6 +79,12 @@ import {
   type BlobInstallResult,
 } from './blob.ts';
 import packageJson from '../package.json' with { type: 'json' };
+import {
+  buildInstallTargets,
+  targetDisplayName,
+  targetKey,
+  type InstallTarget,
+} from './install-core.ts';
 export function initTelemetry(version: string): void {
   setVersion(version);
 }
@@ -246,49 +252,6 @@ function buildAgentSummaryLines(targetAgents: AgentType[], installMode: InstallM
   }
 
   return lines;
-}
-
-/**
- * A concrete install destination. For Eve, `subagent` optionally targets a
- * subagent's skills directory (`agent/subagents/<name>/skills`); when omitted
- * the skill installs to the root agent (`agent/skills`). Other agents never set
- * `subagent`.
- */
-interface InstallTarget {
-  agent: AgentType;
-  subagent?: string;
-}
-
-/** Human-readable label for an install target, e.g. "Eve (research)". */
-function targetDisplayName(target: InstallTarget): string {
-  const base = agents[target.agent].displayName;
-  return target.subagent ? `${base} (${target.subagent})` : base;
-}
-
-/** Stable key used to deduplicate / index per-target state. */
-function targetKey(target: InstallTarget): string {
-  return target.subagent ? `${target.agent}:${target.subagent}` : target.agent;
-}
-
-/**
- * Expand the selected agents into concrete install targets, fanning Eve out
- * across the chosen subagents (root and/or named subagents).
- */
-function buildInstallTargets(
-  targetAgents: AgentType[],
-  eveSubagentTargets: Array<string | undefined>
-): InstallTarget[] {
-  const targets: InstallTarget[] = [];
-  for (const agent of targetAgents) {
-    if (agent === 'eve') {
-      for (const subagent of eveSubagentTargets) {
-        targets.push({ agent, subagent });
-      }
-    } else {
-      targets.push({ agent });
-    }
-  }
-  return targets;
 }
 
 /**
