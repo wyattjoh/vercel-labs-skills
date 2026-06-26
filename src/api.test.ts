@@ -1,8 +1,9 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { existsSync, rmSync, mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { resolve, install } from './api.ts';
+import { wellKnownProvider, type WellKnownSkill } from './providers/wellknown.ts';
 
 function writeSkill(dir: string, name: string, description: string): void {
   mkdirSync(dir, { recursive: true });
@@ -103,5 +104,84 @@ describe('install', () => {
       mode: 'copy',
     });
     expect(report.results.some((r) => !r.success && r.error)).toBe(true);
+  });
+
+  it('fans out one failed entry per agent when a descriptor cannot be matched at install time', async () => {
+    writeSkill(join(srcDir, 'skills', 'beta'), 'beta', 'Second skill');
+    const resolved = await resolve(srcDir);
+
+    // Mutate the descriptor so subpath and name won't match anything in the source.
+    const unmatched = resolved.map((d) => ({
+      ...d,
+      subpath: 'skills/nonexistent',
+      name: 'nonexistent',
+    }));
+
+    const report = await install({
+      skills: unmatched,
+      agents: ['claude-code', 'cursor'],
+      cwd: destDir,
+      mode: 'copy',
+    });
+
+    // One failed entry per requested agent, not a single fake 'universal' sentinel.
+    expect(report.results).toHaveLength(2);
+    expect(report.results.every((r) => !r.success)).toBe(true);
+    expect(report.results.map((r) => r.agent)).toEqual(
+      expect.arrayContaining(['claude-code', 'cursor'])
+    );
+    expect(report.results.some((r) => r.agent === 'universal')).toBe(false);
+  });
+});
+
+describe('well-known install path', () => {
+  let destDir: string;
+
+  beforeEach(() => {
+    destDir = join(tmpdir(), `skills-wk-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    mkdirSync(destDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    if (existsSync(destDir)) rmSync(destDir, { recursive: true, force: true });
+  });
+
+  it('resolves and installs a well-known skill via mocked provider', async () => {
+    const skillContent =
+      '---\nname: Test Skill\ndescription: A synthetic test skill\n---\n\n# Test Skill\n';
+    const mockSkill: WellKnownSkill = {
+      name: 'Test Skill',
+      description: 'A synthetic test skill',
+      content: skillContent,
+      installName: 'test-skill',
+      sourceUrl: 'https://example.com/.well-known/agent-skills/test-skill/SKILL.md',
+      files: new Map([['SKILL.md', skillContent]]),
+      indexEntry: {
+        name: 'test-skill',
+        description: 'A synthetic test skill',
+        files: ['SKILL.md'],
+      },
+    };
+
+    vi.spyOn(wellKnownProvider, 'fetchAllSkills').mockResolvedValue([mockSkill]);
+
+    const resolved = await resolve('https://example.com');
+    expect(resolved).toHaveLength(1);
+    expect(resolved[0]!.kind).toBe('well-known');
+    expect(resolved[0]!.name).toBe('Test Skill');
+    expect(resolved[0]!.installName).toBe('test-skill');
+
+    const report = await install({
+      skills: resolved,
+      agents: ['claude-code'],
+      cwd: destDir,
+      mode: 'copy',
+    });
+
+    expect(report.results.length).toBeGreaterThan(0);
+    expect(report.results.every((r) => r.success)).toBe(true);
+    // Well-known copy mode installs to <cwd>/<agent.skillsDir>/<installName>.
+    expect(existsSync(join(destDir, '.claude', 'skills', 'test-skill'))).toBe(true);
   });
 });

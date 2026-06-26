@@ -7,7 +7,7 @@ import {
   type ResolveResult,
   type CoreInstallResult,
 } from './install-core.ts';
-import type { WellKnownSkill } from './providers/wellknown.ts';
+import { wellKnownProvider, type WellKnownSkill } from './providers/wellknown.ts';
 import type { AgentType, Skill } from './types.ts';
 
 export type { AgentType, Skill } from './types.ts';
@@ -146,22 +146,26 @@ function matchWellKnownSkill(
   return skills.find((s) => s.name === descriptor.name);
 }
 
-/** Map a descriptor and the core results for its skill to public result entries. */
+/**
+ * Map a descriptor and the core results for its skill to public result entries.
+ * When the skill could not be matched (matchedName is undefined), fans out one
+ * failed entry per requested agent so the report always has one entry per
+ * (skill, agent) pair attempted (matching the InstallReport contract).
+ */
 function toEntries(
   descriptor: ResolvedSkill,
   matchedName: string | undefined,
-  coreResults: CoreInstallResult[]
+  coreResults: CoreInstallResult[],
+  agents: AgentType[]
 ): InstallResultEntry[] {
   if (matchedName === undefined) {
-    return [
-      {
-        skill: descriptor,
-        agent: 'universal' as AgentType,
-        success: false,
-        path: '',
-        error: `Skill "${descriptor.name}" was not found in source "${descriptor.source}" at install time.`,
-      },
-    ];
+    return agents.map((agent) => ({
+      skill: descriptor,
+      agent,
+      success: false,
+      path: '',
+      error: `Skill "${descriptor.name}" was not found in source "${descriptor.source}" at install time.`,
+    }));
   }
   return coreResults
     .filter((r) => r.skill === matchedName)
@@ -179,6 +183,10 @@ function toEntries(
  * each source once, matches each descriptor back to its skill, installs to the
  * given agents, and records lock entries. Pure: no prompts, no process exit, no
  * telemetry. Per-(skill, agent) failures are reported in results.
+ *
+ * Note: this function performs no console output of its own. The one exception
+ * is that global installs against a GitHub source may emit a single rate-limit
+ * warning to stderr via the shared GitHub token helper in skill-lock.ts.
  */
 export async function install(options: InstallOptions): Promise<InstallReport> {
   const {
@@ -203,15 +211,22 @@ export async function install(options: InstallOptions): Promise<InstallReport> {
   const results: InstallResultEntry[] = [];
 
   for (const [source, descriptors] of groups) {
-    const result: ResolveResult = await resolveSkills(source);
+    // Re-resolve with fullDepth: true so that descriptors produced by a
+    // resolve() call with fullDepth can be matched back. Broadening here is safe
+    // because each descriptor is matched narrowly by subpath/installName, not
+    // by position or list order.
+    const result: ResolveResult = await resolveSkills(source, { fullDepth: true });
     try {
       if (result.kind === 'well-known') {
+        // Two descriptors from the same source sharing the same installName would
+        // collapse to one map key here (accepted, narrow limitation; precise
+        // matching is by installName/name).
         const selected: WellKnownSkill[] = [];
         const descByName = new Map<string, ResolvedSkill>();
         for (const d of descriptors) {
           const match = matchWellKnownSkill(d, result.skills);
           if (!match) {
-            results.push(...toEntries(d, undefined, []));
+            results.push(...toEntries(d, undefined, [], agents));
             continue;
           }
           selected.push(match);
@@ -221,22 +236,28 @@ export async function install(options: InstallOptions): Promise<InstallReport> {
           const { results: coreResults } = await installWellKnownSkills({
             skills: selected,
             agents,
-            sourceIdentifier: result.parsed.url,
+            // Mirror the CLI: derive the lock sourceIdentifier via
+            // wellKnownProvider.getSourceIdentifier (returns the bare hostname)
+            // so API-written and CLI-written lock entries are identical.
+            sourceIdentifier: wellKnownProvider.getSourceIdentifier(result.parsed.url),
             global: installGlobally,
             cwd,
             mode,
           });
           for (const [installName, d] of descByName) {
-            results.push(...toEntries(d, installName, coreResults));
+            results.push(...toEntries(d, installName, coreResults, agents));
           }
         }
       } else {
+        // Two descriptors from the same source sharing the same display name would
+        // collapse to one map key here (accepted, narrow limitation; precise
+        // matching is by subpath/name).
         const selected: Skill[] = [];
         const descByDisplay = new Map<string, ResolvedSkill>();
         for (const d of descriptors) {
           const match = matchGitSkill(d, result.base, result.skills);
           if (!match) {
-            results.push(...toEntries(d, undefined, []));
+            results.push(...toEntries(d, undefined, [], agents));
             continue;
           }
           selected.push(match);
@@ -253,7 +274,7 @@ export async function install(options: InstallOptions): Promise<InstallReport> {
             mode,
           });
           for (const [display, d] of descByDisplay) {
-            results.push(...toEntries(d, display, coreResults));
+            results.push(...toEntries(d, display, coreResults, agents));
           }
         }
       }
