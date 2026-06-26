@@ -7,6 +7,12 @@
     "skills": "./bin/cli.mjs",
     "add-skill": "./bin/cli.mjs"
   },
+  "exports": {
+    ".": {
+      "types": "./dist/api.d.mts",
+      "import": "./dist/api.mjs"
+    }
+  },
   "files": [
     "dist",
     "bin",
