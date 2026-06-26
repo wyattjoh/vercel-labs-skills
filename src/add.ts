@@ -1,9 +1,8 @@
-import { createHash } from 'node:crypto';
 import * as p from '@clack/prompts';
 import pc from 'picocolors';
 import { existsSync } from 'fs';
 import { homedir } from 'os';
-import { sep, join, dirname } from 'path';
+import { sep } from 'path';
 import { parseSource, getOwnerRepo, parseOwnerRepo, isRepoPrivate } from './source-parser.ts';
 import { stripTerminalEscapes } from './sanitize.ts';
 import { searchMultiselect } from './prompts/search-multiselect.ts';
@@ -24,18 +23,10 @@ async function isSourcePrivate(source: string): Promise<boolean | null> {
   return isRepoPrivate(ownerRepo.owner, ownerRepo.repo);
 }
 
-export function getLockSource(parsedUrl: string, normalizedSource: string | null): string | null {
-  // Preserve SSH URLs in lock files instead of normalizing to owner/repo shorthand.
-  // When normalizedSource is used, parseSource() later resolves it to HTTPS,
-  // breaking restore for private repos that require SSH authentication.
-  const isSSH = parsedUrl.startsWith('git@') || parsedUrl.startsWith('ssh://');
-  return isSSH ? parsedUrl : normalizedSource;
-}
+export { getLockSource } from './install-core.ts';
 import { cloneRepo, cleanupTempDir, GitCloneError } from './git.ts';
 import { discoverSkills, getSkillDisplayName, filterSkills } from './skills.ts';
 import {
-  installSkillForAgent,
-  installBlobSkillForAgent,
   isSkillInstalled,
   getCanonicalPath,
   installWellKnownSkillForAgent,
@@ -70,19 +61,14 @@ import {
 } from './skill-lock.ts';
 import { addSkillToLocalLock, computeSkillFolderHash } from './local-lock.ts';
 import type { Skill, AgentType } from './types.ts';
-import {
-  tryBlobInstall,
-  BLOB_ALLOWED_REPOS,
-  getSkillFolderHashFromTree,
-  fetchRepoTree,
-  type BlobSkill,
-  type BlobInstallResult,
-} from './blob.ts';
+import { tryBlobInstall, BLOB_ALLOWED_REPOS, type BlobInstallResult } from './blob.ts';
 import packageJson from '../package.json' with { type: 'json' };
 import {
   buildInstallTargets,
   targetDisplayName,
   targetKey,
+  installGitSkills,
+  computeSingleFileSkillHash,
   type InstallTarget,
 } from './install-core.ts';
 export function initTelemetry(version: string): void {
@@ -188,13 +174,6 @@ function shortenPath(fullPath: string, cwd: string): string {
     return '.' + fullPath.slice(cwd.length);
   }
   return fullPath;
-}
-
-function computeSingleFileSkillHash(contents: string): string {
-  const hash = createHash('sha256');
-  hash.update('SKILL.md');
-  hash.update(contents);
-  return hash.digest('hex');
 }
 
 /**
@@ -1659,98 +1638,30 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
     }
 
     spinner.start('Installing skills...');
-
-    const results: {
-      skill: string;
-      agent: string;
-      success: boolean;
-      path: string;
-      canonicalPath?: string;
-      mode: InstallMode;
-      symlinkFailed?: boolean;
-      error?: string;
-      pluginName?: string;
-    }[] = [];
-
-    for (const skill of selectedSkills) {
-      for (const target of installTargets) {
-        const { agent, subagent } = target;
-        let result;
-        if (blobResult && 'files' in skill) {
-          // Blob-based install: write files from snapshot
-          const blobSkill = skill as BlobSkill;
-          result = await installBlobSkillForAgent(
-            { installName: blobSkill.name, files: blobSkill.files },
-            agent,
-            { global: installGlobally, mode: installMode, eveSubagent: subagent }
-          );
-        } else if (tempDir && skill.path === tempDir && skill.rawContent) {
-          // Remote root-level SKILL.md: install the skill file, not the whole repository.
-          result = await installBlobSkillForAgent(
-            { installName: skill.name, files: [{ path: 'SKILL.md', contents: skill.rawContent }] },
-            agent,
-            { global: installGlobally, mode: installMode }
-          );
-        } else {
-          // Disk-based install: copy from cloned/local directory
-          result = await installSkillForAgent(skill, agent, {
-            global: installGlobally,
-            mode: installMode,
-            eveSubagent: subagent,
-          });
-        }
-        results.push({
-          skill: getSkillDisplayName(skill),
-          agent: targetDisplayName(target),
-          pluginName: skill.pluginName,
-          ...result,
-        });
-      }
-    }
-
+    const { results, skillFiles } = await installGitSkills({
+      parsed,
+      skills: selectedSkills,
+      targets: installTargets,
+      base: tempDir ?? undefined,
+      global: installGlobally,
+      cwd,
+      mode: installMode,
+      eveSubagentTargets,
+      blobResult,
+    });
     spinner.stop('Installation complete');
 
     console.log();
     const successful = results.filter((r) => r.success);
     const failed = results.filter((r) => !r.success);
-    // Track installation result
-    // Build skillFiles map: { skillName: relative path to SKILL.md from repo root }
-    const skillFiles: Record<string, string> = {};
-    for (const skill of selectedSkills) {
-      if (blobResult && 'repoPath' in skill) {
-        // Blob-based: repoPath is already the repo-relative path (e.g., "skills/react/SKILL.md")
-        skillFiles[skill.name] = (skill as BlobSkill).repoPath;
-      } else if (tempDir && skill.path === tempDir) {
-        // Skill is at root level of repo
-        skillFiles[skill.name] = 'SKILL.md';
-      } else if (tempDir && skill.path.startsWith(tempDir + sep)) {
-        // Compute path relative to repo root (tempDir), not search path
-        // Use forward slashes for telemetry (URL-style paths)
-        skillFiles[skill.name] =
-          skill.path
-            .slice(tempDir.length + 1)
-            .split(sep)
-            .join('/') + '/SKILL.md';
-      } else {
-        // Local path - skip telemetry for local installs
-        continue;
-      }
-    }
 
-    // Normalize source to owner/repo format for telemetry
     const normalizedSource = getOwnerRepo(parsed);
 
-    const lockSource = getLockSource(parsed.url, normalizedSource);
-
-    // Only track if we have a valid remote source and it's not a private repo.
-    // repoPrivacyPromise was started early (right after parsing) so it has
-    // already been running in parallel with the entire install — no stall here.
+    // Telemetry stays in the CLI (uses skillFiles returned by the core).
     if (normalizedSource) {
       const ownerRepo = parseOwnerRepo(normalizedSource);
       if (ownerRepo) {
         const isPrivate = await repoPrivacyPromise;
-        // Only send telemetry if repo is public (isPrivate === false)
-        // If we can't determine (null), err on the side of caution and skip telemetry
         if (isPrivate === false) {
           track({
             event: 'install',
@@ -1762,7 +1673,6 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
           });
         }
       } else {
-        // If we can't parse owner/repo, still send telemetry (for non-GitHub sources)
         track({
           event: 'install',
           source: normalizedSource,
@@ -1771,94 +1681,6 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
           ...(installGlobally && { global: '1' }),
           skillFiles: JSON.stringify(skillFiles),
         });
-      }
-    }
-
-    // Add to skill lock file for update tracking (only for global installs)
-    if (successful.length > 0 && installGlobally && normalizedSource) {
-      const successfulSkillNames = new Set(successful.map((r) => r.skill));
-
-      // For GitHub clone installs, fetch the repo tree once and reuse it
-      // for all skills — avoids N sequential API calls that take ~400ms each.
-      let cachedTree: Awaited<ReturnType<typeof fetchRepoTree>> | undefined;
-      if (parsed.type === 'github' && !blobResult) {
-        cachedTree = await fetchRepoTree(normalizedSource, parsed.ref, getGitHubToken);
-      }
-
-      for (const skill of selectedSkills) {
-        const skillDisplayName = getSkillDisplayName(skill);
-        if (successfulSkillNames.has(skillDisplayName)) {
-          try {
-            let skillFolderHash = '';
-            const skillPathValue = skillFiles[skill.name];
-
-            if (blobResult && skillPathValue) {
-              const hash = getSkillFolderHashFromTree(blobResult.tree, skillPathValue);
-              if (hash) skillFolderHash = hash;
-            } else if (parsed.type === 'github' && skillPathValue && cachedTree) {
-              const hash = getSkillFolderHashFromTree(cachedTree, skillPathValue);
-              if (hash) skillFolderHash = hash;
-            } else if (skillPathValue && tempDir) {
-              const skillDir = join(tempDir, dirname(skillPathValue));
-              const hash = await computeSkillFolderHash(skillDir);
-              if (hash) skillFolderHash = hash;
-            }
-
-            await addSkillToLock(skill.name, {
-              source: lockSource || normalizedSource,
-              sourceType: parsed.type,
-              sourceUrl: parsed.url,
-              ref: parsed.ref,
-              skillPath: skillPathValue,
-              skillFolderHash,
-              pluginName: skill.pluginName,
-            });
-          } catch {
-            // Don't fail installation if lock file update fails
-          }
-        }
-      }
-    }
-
-    // Add to local lock file for project-scoped installs
-    if (successful.length > 0 && !installGlobally) {
-      const successfulSkillNames = new Set(successful.map((r) => r.skill));
-      // Record Eve subagent placement (root = '') so `update` can restore it.
-      // Only meaningful when Eve is among the targets and a non-root subagent
-      // was selected; otherwise omit for a clean, minimal lock entry.
-      const eveSubagents = targetAgents.includes('eve')
-        ? eveSubagentTargets.map((s) => s ?? '')
-        : undefined;
-      const recordSubagents =
-        eveSubagents && (eveSubagents.length > 1 || eveSubagents.some((s) => s !== ''));
-      for (const skill of selectedSkills) {
-        const skillDisplayName = getSkillDisplayName(skill);
-        if (successfulSkillNames.has(skillDisplayName)) {
-          try {
-            // For blob skills, use the snapshot hash; for disk skills, compute from files
-            const computedHash =
-              blobResult && 'snapshotHash' in skill
-                ? (skill as BlobSkill).snapshotHash
-                : tempDir && skill.path === tempDir && skill.rawContent
-                  ? computeSingleFileSkillHash(skill.rawContent)
-                  : await computeSkillFolderHash(skill.path);
-            const skillPathValue = skillFiles[skill.name];
-            await addSkillToLocalLock(
-              skill.name,
-              {
-                source: lockSource || parsed.url,
-                ref: parsed.ref,
-                sourceType: parsed.type,
-                ...(skillPathValue && { skillPath: skillPathValue }),
-                computedHash,
-                ...(recordSubagents && { subagents: eveSubagents }),
-              },
-              cwd
-            );
-          } catch {
-            // Don't fail installation if lock file update fails
-          }
-        }
       }
     }
 

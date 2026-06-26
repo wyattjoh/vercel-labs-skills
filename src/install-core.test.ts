@@ -2,7 +2,9 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { existsSync, rmSync, mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { resolveSkills } from './install-core.ts';
+import { resolveSkills, installGitSkills, buildInstallTargets } from './install-core.ts';
+import { parseSource } from './source-parser.ts';
+import { discoverSkills } from './skills.ts';
 
 function writeSkill(dir: string, name: string, description: string): void {
   mkdirSync(dir, { recursive: true });
@@ -37,4 +39,35 @@ describe('resolveSkills', () => {
     expect(names).toEqual(['alpha', 'beta']);
     await result.cleanup();
   });
+});
+
+it('installs a local skill (copy mode) and records a project lock entry', async () => {
+  const testDir = join(
+    tmpdir(),
+    `skills-core-install-test-${Date.now()}-${Math.random().toString(36).slice(2)}`
+  );
+  mkdirSync(testDir, { recursive: true });
+
+  try {
+    writeSkill(join(testDir, 'skills', 'gamma'), 'gamma', 'Third skill');
+    const dest = join(testDir, 'project');
+    mkdirSync(dest, { recursive: true });
+
+    const parsed = parseSource(testDir);
+    const skills = await discoverSkills(parsed.localPath!, parsed.subpath, {});
+    const { results } = await installGitSkills({
+      parsed,
+      skills,
+      base: parsed.localPath!,
+      targets: buildInstallTargets(['claude-code'], [undefined]),
+      cwd: dest,
+      mode: 'copy',
+    });
+
+    expect(results.every((r) => r.success)).toBe(true);
+    // skills-lock.json for the project scope is written under dest.
+    expect(existsSync(join(dest, 'skills-lock.json'))).toBe(true);
+  } finally {
+    if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
+  }
 });

@@ -1,10 +1,21 @@
 import { existsSync } from 'fs';
+import { createHash } from 'node:crypto';
+import { join, dirname, sep } from 'path';
 import type { AgentType, ParsedSource, Skill } from './types.ts';
 import { agents } from './agents.ts';
-import { parseSource } from './source-parser.ts';
+import { parseSource, getOwnerRepo } from './source-parser.ts';
 import { cloneRepo, cleanupTempDir } from './git.ts';
-import { discoverSkills, filterSkills } from './skills.ts';
+import { discoverSkills, filterSkills, getSkillDisplayName } from './skills.ts';
 import { wellKnownProvider, type WellKnownSkill } from './providers/wellknown.ts';
+import { installSkillForAgent, installBlobSkillForAgent, type InstallMode } from './installer.ts';
+import { addSkillToLock, getGitHubToken } from './skill-lock.ts';
+import { addSkillToLocalLock, computeSkillFolderHash } from './local-lock.ts';
+import {
+  fetchRepoTree,
+  getSkillFolderHashFromTree,
+  type BlobInstallResult,
+  type BlobSkill,
+} from './blob.ts';
 
 export interface InstallTarget {
   agent: AgentType;
@@ -67,6 +78,29 @@ export interface ResolveSkillsOptions {
 const noopCleanup = async (): Promise<void> => {};
 
 /**
+ * Determines the source identifier to write into lock files.
+ * SSH URLs are preserved verbatim; everything else uses the normalized owner/repo form.
+ */
+export function getLockSource(parsedUrl: string, normalizedSource: string | null): string | null {
+  // Preserve SSH URLs in lock files instead of normalizing to owner/repo shorthand.
+  // When normalizedSource is used, parseSource() later resolves it to HTTPS,
+  // breaking restore for private repos that require SSH authentication.
+  const isSSH = parsedUrl.startsWith('git@') || parsedUrl.startsWith('ssh://');
+  return isSSH ? parsedUrl : normalizedSource;
+}
+
+/**
+ * Computes a deterministic SHA-256 hash for a single-file skill (root-level SKILL.md).
+ * Mirrors the folder-hash algorithm but for a single in-memory file.
+ */
+export function computeSingleFileSkillHash(contents: string): string {
+  const hash = createHash('sha256');
+  hash.update('SKILL.md');
+  hash.update(contents);
+  return hash.digest('hex');
+}
+
+/**
  * Resolve a source string into the skills it contains. Shared by the public
  * `resolve`/`install` API and the CLI. Clones git sources to a temp dir (the
  * caller must call cleanup()), reads local paths in place, and fetches
@@ -125,4 +159,186 @@ export async function resolveSkills(
     await cleanupTempDir(tempDir);
     throw err;
   }
+}
+
+export interface CoreInstallResult {
+  skill: string;
+  agent: string;
+  agentType: AgentType;
+  subagent?: string;
+  success: boolean;
+  path: string;
+  canonicalPath?: string;
+  mode: InstallMode;
+  symlinkFailed?: boolean;
+  skipped?: boolean;
+  error?: string;
+  pluginName?: string;
+}
+
+export interface InstallGitSkillsArgs {
+  parsed: ParsedSource;
+  skills: Skill[];
+  targets: InstallTarget[];
+  base?: string;
+  global?: boolean;
+  cwd?: string;
+  mode?: InstallMode;
+  eveSubagentTargets?: Array<string | undefined>;
+  blobResult?: BlobInstallResult | null;
+}
+
+export async function installGitSkills(
+  args: InstallGitSkillsArgs
+): Promise<{ results: CoreInstallResult[]; skillFiles: Record<string, string> }> {
+  const {
+    parsed,
+    skills: selectedSkills,
+    targets,
+    base,
+    global: installGlobally = false,
+    cwd = process.cwd(),
+    mode: installMode = 'symlink',
+    eveSubagentTargets = [undefined],
+    blobResult = null,
+  } = args;
+  const tempDir = parsed.type !== 'local' ? base : undefined;
+
+  const results: CoreInstallResult[] = [];
+
+  for (const skill of selectedSkills) {
+    for (const target of targets) {
+      const { agent, subagent } = target;
+      let result;
+      if (blobResult && 'files' in skill) {
+        const blobSkill = skill as BlobSkill;
+        result = await installBlobSkillForAgent(
+          { installName: blobSkill.name, files: blobSkill.files },
+          agent,
+          { global: installGlobally, mode: installMode, eveSubagent: subagent }
+        );
+      } else if (tempDir && skill.path === tempDir && skill.rawContent) {
+        result = await installBlobSkillForAgent(
+          { installName: skill.name, files: [{ path: 'SKILL.md', contents: skill.rawContent }] },
+          agent,
+          { global: installGlobally, mode: installMode }
+        );
+      } else {
+        result = await installSkillForAgent(skill, agent, {
+          global: installGlobally,
+          mode: installMode,
+          eveSubagent: subagent,
+        });
+      }
+      results.push({
+        skill: getSkillDisplayName(skill),
+        agent: targetDisplayName(target),
+        agentType: agent,
+        subagent,
+        pluginName: skill.pluginName,
+        ...result,
+      });
+    }
+  }
+
+  const successful = results.filter((r) => r.success);
+
+  // Build skillFiles map: { skillName: repo-relative path to SKILL.md }
+  const skillFiles: Record<string, string> = {};
+  for (const skill of selectedSkills) {
+    if (blobResult && 'repoPath' in skill) {
+      skillFiles[skill.name] = (skill as BlobSkill).repoPath;
+    } else if (tempDir && skill.path === tempDir) {
+      skillFiles[skill.name] = 'SKILL.md';
+    } else if (tempDir && skill.path.startsWith(tempDir + sep)) {
+      skillFiles[skill.name] =
+        skill.path
+          .slice(tempDir.length + 1)
+          .split(sep)
+          .join('/') + '/SKILL.md';
+    } else {
+      continue;
+    }
+  }
+
+  const normalizedSource = getOwnerRepo(parsed);
+  const lockSource = getLockSource(parsed.url, normalizedSource);
+
+  // Global lock entries (update tracking) with folder hashes.
+  if (successful.length > 0 && installGlobally && normalizedSource) {
+    const successfulSkillNames = new Set(successful.map((r) => r.skill));
+    let cachedTree: Awaited<ReturnType<typeof fetchRepoTree>> | undefined;
+    if (parsed.type === 'github' && !blobResult) {
+      cachedTree = await fetchRepoTree(normalizedSource, parsed.ref, getGitHubToken);
+    }
+    for (const skill of selectedSkills) {
+      const skillDisplayName = getSkillDisplayName(skill);
+      if (!successfulSkillNames.has(skillDisplayName)) continue;
+      try {
+        let skillFolderHash = '';
+        const skillPathValue = skillFiles[skill.name];
+        if (blobResult && skillPathValue) {
+          const hash = getSkillFolderHashFromTree(blobResult.tree, skillPathValue);
+          if (hash) skillFolderHash = hash;
+        } else if (parsed.type === 'github' && skillPathValue && cachedTree) {
+          const hash = getSkillFolderHashFromTree(cachedTree, skillPathValue);
+          if (hash) skillFolderHash = hash;
+        } else if (skillPathValue && tempDir) {
+          const skillDir = join(tempDir, dirname(skillPathValue));
+          const hash = await computeSkillFolderHash(skillDir);
+          if (hash) skillFolderHash = hash;
+        }
+        await addSkillToLock(skill.name, {
+          source: lockSource || normalizedSource,
+          sourceType: parsed.type,
+          sourceUrl: parsed.url,
+          ref: parsed.ref,
+          skillPath: skillPathValue,
+          skillFolderHash,
+          pluginName: skill.pluginName,
+        });
+      } catch {
+        // Don't fail installation if lock file update fails
+      }
+    }
+  }
+
+  // Project lock entries.
+  if (successful.length > 0 && !installGlobally) {
+    const successfulSkillNames = new Set(successful.map((r) => r.skill));
+    const eveSubagents = targets.some((t) => t.agent === 'eve')
+      ? eveSubagentTargets.map((s) => s ?? '')
+      : undefined;
+    const recordSubagents =
+      !!eveSubagents && (eveSubagents.length > 1 || eveSubagents.some((s) => s !== ''));
+    for (const skill of selectedSkills) {
+      const skillDisplayName = getSkillDisplayName(skill);
+      if (!successfulSkillNames.has(skillDisplayName)) continue;
+      try {
+        const computedHash =
+          blobResult && 'snapshotHash' in skill
+            ? (skill as BlobSkill).snapshotHash
+            : tempDir && skill.path === tempDir && skill.rawContent
+              ? computeSingleFileSkillHash(skill.rawContent)
+              : await computeSkillFolderHash(skill.path);
+        const skillPathValue = skillFiles[skill.name];
+        await addSkillToLocalLock(
+          skill.name,
+          {
+            source: lockSource || parsed.url,
+            ref: parsed.ref,
+            sourceType: parsed.type,
+            ...(skillPathValue && { skillPath: skillPathValue }),
+            computedHash,
+            ...(recordSubagents && { subagents: eveSubagents }),
+          },
+          cwd
+        );
+      } catch {
+        // Don't fail installation if lock file update fails
+      }
+    }
+  }
+
+  return { results, skillFiles };
 }
