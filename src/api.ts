@@ -1,4 +1,3 @@
-import { relative, sep } from 'path';
 import {
   resolveSkills,
   installGitSkills,
@@ -6,34 +5,24 @@ import {
   buildInstallTargets,
   type ResolveResult,
   type CoreInstallResult,
-  type InstallTarget,
   type SkillKind,
 } from './install-core.ts';
-import { isFullCommitSha } from './git.ts';
-import { wellKnownProvider, type WellKnownSkill } from './providers/wellknown.ts';
+import { wellKnownProvider } from './providers/wellknown.ts';
 import { getSkillDisplayName } from './skills.ts';
 import { getGitHubToken } from './skill-lock.ts';
-import type { BlobSkill } from './blob.ts';
 import type { AgentType, Skill } from './types.ts';
 
 export type { AgentType } from './types.ts';
 export type { SkillKind } from './install-core.ts';
 
 /**
- * A serializable descriptor for a single skill discovered by {@link resolve}.
+ * Read-only display metadata for one skill discovered by {@link resolve}.
  *
- * It carries its own origin so {@link install} can re-fetch it later without a
- * live temp directory, which means a descriptor (or an array of them) can be
- * JSON-serialized, stored, or sent across a process boundary between the
- * resolve and install steps.
- *
- * Fields fall into two groups:
- * - Display metadata (`kind`, `name`, `description`, `source`, `ref`,
- *   `pluginName`): safe for integrators to read and surface in their own UI so
- *   a user can decide what to install.
- * - Matching internals (`subpath`, `fullDepth`, `installName`): used by
- *   {@link install} to match a descriptor back to its skill after re-resolving
- *   the source. Treat these as opaque; do not synthesize or mutate them.
+ * These fields are safe for integrators to read and surface in their own UI so a
+ * user can decide what to install. To install a subset, pass the exact objects
+ * from {@link ResolveHandle.skills} back to {@link ResolveHandle.install} (or the
+ * standalone {@link install}); selection is by object identity, so do not clone
+ * or synthesize descriptors.
  */
 export interface ResolvedSkill {
   /** How the source was resolved: a git repo, a local path, or a well-known endpoint. */
@@ -44,35 +33,7 @@ export interface ResolvedSkill {
   description: string;
   /** The source string this skill was resolved from. */
   source: string;
-  /**
-   * git: the ref the skill was resolved at. For a cloned source this is the
-   * exact commit SHA the clone checked out, and {@link install} re-fetches that
-   * commit so the install is pinned to what resolve() saw rather than a moving
-   * branch's current tip. For blob-resolved sources (the GitHub fast-path for
-   * allow-listed repos) this is the branch/tag from `source`, since the blob
-   * download API is keyed by skill slug, not commit, and cannot be pinned; those
-   * re-resolve to the branch's current tip. Not used for matching.
-   */
-  ref?: string;
-  /**
-   * Matching internal. git/local: repo-relative path to the skill. Set for both
-   * clone- and blob-resolved skills so the resolve→install round trip can match
-   * by path regardless of which path produced the descriptor.
-   */
-  subpath?: string;
-  /**
-   * Matching internal. git: whether the source was resolved with full-depth
-   * discovery. {@link install} re-resolves at the same depth so the descriptor
-   * matches back; when unset it can take the blob fast-path (no clone) instead
-   * of forcing a full clone.
-   */
-  fullDepth?: boolean;
-  /** Matching internal. well-known: install-directory key, for precise matching. */
-  installName?: string;
-  /**
-   * Name of the plugin this skill belongs to, if any. Informational display
-   * metadata for integrators; not used for matching.
-   */
+  /** Name of the plugin this skill belongs to, if any. */
   pluginName?: string;
 }
 
@@ -86,95 +47,6 @@ export interface ResolveOptions {
   fullDepth?: boolean;
 }
 
-/** Repo-relative path of a clone-resolved skill, using forward slashes. */
-function skillSubpath(base: string, skill: Skill): string | undefined {
-  const rel = relative(base, skill.path);
-  if (!rel || rel === '.') return undefined;
-  return rel.split(sep).join('/');
-}
-
-/** Repo-relative directory of a blob-resolved skill's SKILL.md, if it has one. */
-function blobSubpath(skill: Skill): string | undefined {
-  if (!('repoPath' in skill)) return undefined;
-  const dir = (skill as BlobSkill).repoPath.split('/').slice(0, -1).join('/');
-  return dir || undefined;
-}
-
-/**
- * Repo-relative directory of a skill regardless of how it was resolved: a clone
- * checkout (base + on-disk path) or an in-memory blob snapshot (repoPath).
- */
-function candidateSubpath(base: string | undefined, skill: Skill): string | undefined {
-  return base ? skillSubpath(base, skill) : blobSubpath(skill);
-}
-
-function toDescriptors(source: string, result: ResolveResult, fullDepth: boolean): ResolvedSkill[] {
-  const descriptorSource =
-    result.kind === 'local' && result.parsed.localPath ? result.parsed.localPath : source;
-  if (result.kind === 'well-known') {
-    return result.skills.map((s) => ({
-      kind: 'well-known' as const,
-      name: s.name,
-      description: s.description,
-      source: descriptorSource,
-      installName: s.installName,
-    }));
-  }
-  return result.skills.map((s) => {
-    const descriptor: ResolvedSkill = {
-      kind: result.kind,
-      name: s.name,
-      description: s.description,
-      source: descriptorSource,
-    };
-    // Prefer the exact commit the clone checked out (pins a later install);
-    // fall back to the source's own ref for blob-resolved skills.
-    const ref = result.resolvedRef ?? result.parsed.ref;
-    if (ref) descriptor.ref = ref;
-    const subpath = candidateSubpath(result.base, s);
-    if (subpath) descriptor.subpath = subpath;
-    if (fullDepth) descriptor.fullDepth = true;
-    if (s.pluginName) descriptor.pluginName = s.pluginName;
-    return descriptor;
-  });
-}
-
-/**
- * Resolve a source into the skills it contains.
- *
- * Accepts any source the CLI accepts: local paths, GitHub/GitLab shorthand and
- * URLs, SSH, direct git, and well-known endpoints, with optional `#ref` and
- * `@skill` selectors (e.g. `owner/repo#main@my-skill`). Performs network and
- * filesystem I/O (it may clone a repo or hit a remote API) but cleans up any
- * temp directory before returning, so no live checkout survives the call.
- *
- * @param source - The source string to resolve.
- * @param options - Resolution options. See {@link ResolveOptions}.
- * @returns Serializable {@link ResolvedSkill} descriptors, one per discovered
- *   skill. Pass these (or a chosen subset) to {@link install}.
- * @throws If the source cannot be parsed or resolved (e.g. a missing local
- *   path, an unreachable repo, or an auth failure).
- */
-export async function resolve(
-  source: string,
-  options: ResolveOptions = {}
-): Promise<ResolvedSkill[]> {
-  // Opt into the GitHub blob fast-path so eligible sources resolve without a
-  // clone. The descriptors it yields match identically downstream (install()
-  // matches by subpath/name, both of which blob results carry).
-  const fullDepth = options.fullDepth ?? false;
-  const result = await resolveSkills(source, {
-    fullDepth,
-    tryBlob: true,
-    getToken: getGitHubToken,
-  });
-  try {
-    return toDescriptors(source, result, fullDepth);
-  } finally {
-    await result.cleanup();
-  }
-}
-
 /**
  * How a skill's files are placed into an agent's skills directory.
  * - `symlink`: link to a shared canonical copy (the default).
@@ -182,15 +54,16 @@ export async function resolve(
  */
 export type InstallMode = 'symlink' | 'copy';
 
-/** Options for {@link install}. */
+/** Options for {@link ResolveHandle.install} / {@link install}. */
 export interface InstallOptions {
-  /**
-   * Descriptors to install, as returned by {@link resolve} (or any subset the
-   * caller chose to keep). Duplicates are removed before installing.
-   */
-  skills: ResolvedSkill[];
   /** Agents to install each skill into. Must contain at least one agent. */
   agents: AgentType[];
+  /**
+   * Which resolved skills to install. Pass a subset of the handle's
+   * {@link ResolveHandle.skills} (by object identity) to install only those.
+   * Defaults to all of the handle's skills.
+   */
+  skills?: readonly ResolvedSkill[];
   /**
    * Install into each agent's global skills directory instead of the project.
    * Defaults to false (project-local install under `cwd`).
@@ -232,264 +105,248 @@ export interface InstallResultEntry {
 
 /** The full result of an {@link install} call. */
 export interface InstallReport {
-  /** The deduplicated descriptors that were attempted (the effective input). */
+  /** The descriptors that were installed (the selected subset, or all). */
   skills: ResolvedSkill[];
-  /**
-   * One entry per (skill, agent, Eve subagent) target attempted. A failure for
-   * one target (or one unresolvable source) is reported here rather than thrown,
-   * so the array always covers every attempted target.
-   */
+  /** One entry per (skill, agent, Eve subagent) target attempted. */
   results: InstallResultEntry[];
 }
 
-function dedupeDescriptors(skills: ResolvedSkill[]): ResolvedSkill[] {
-  const seen = new Set<string>();
-  const out: ResolvedSkill[] = [];
-  for (const s of skills) {
-    const key = `${s.source}::${s.kind}::${s.ref ?? ''}::${s.subpath ?? s.installName ?? s.name}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(s);
-  }
-  return out;
+/**
+ * A live resolution produced by {@link resolve}. It holds the checkout (or
+ * in-memory blob snapshot) the skills were resolved from, so {@link install}
+ * writes those exact bytes without re-fetching the source.
+ *
+ * Lifecycle: {@link install} releases the underlying checkout when it finishes,
+ * so a handle is single-use for remote sources. Call {@link cleanup} directly
+ * for the resolve-but-don't-install case; both are safe to call more than once.
+ */
+export interface ResolveHandle {
+  /** Read-only display metadata for the resolved skills, for preview/selection. */
+  readonly skills: readonly ResolvedSkill[];
+  /** Install some or all of the resolved skills. See {@link InstallOptions}. */
+  install(options: InstallOptions): Promise<InstallReport>;
+  /** Release the underlying checkout. Idempotent. */
+  cleanup(): Promise<void>;
 }
 
-function installGroupKey(skill: ResolvedSkill): string {
-  return `${skill.source}::${skill.kind}::${skill.ref ?? ''}::${skill.fullDepth ? 'full' : 'normal'}`;
+/** A resolved skill paired with the live git/local skill it was derived from. */
+interface ResolvedPair {
+  descriptor: ResolvedSkill;
+  skill: Skill;
 }
 
-function matchGitSkill(
-  descriptor: ResolvedSkill,
-  base: string | undefined,
-  skills: Skill[]
-): Skill | undefined {
-  // Prefer a precise subpath match (works for both clone and blob results);
-  // fall back to display name only when the descriptor carries no subpath
-  // (e.g. a root-level skill).
-  if (descriptor.subpath) {
-    const bySubpath = skills.find((s) => candidateSubpath(base, s) === descriptor.subpath);
-    if (bySubpath) return bySubpath;
-  }
-  return skills.find((s) => s.name === descriptor.name);
-}
+type WellKnownProviderSkill = Extract<ResolveResult, { kind: 'well-known' }>['skills'][number];
 
-function matchWellKnownSkill(
-  descriptor: ResolvedSkill,
-  skills: WellKnownSkill[]
-): WellKnownSkill | undefined {
-  if (descriptor.installName) {
-    const byName = skills.find((s) => s.installName === descriptor.installName);
-    if (byName) return byName;
-  }
-  return skills.find((s) => s.name === descriptor.name);
+/** A resolved skill paired with the live well-known skill it was derived from. */
+interface ResolvedWellKnownPair {
+  descriptor: ResolvedSkill;
+  skill: WellKnownProviderSkill;
 }
 
 /**
- * Map a descriptor and the core results for its skill to public result entries.
- * When the skill could not be matched (matchedName is undefined), fans out one
- * failed entry per install target so the report always has one entry per
- * (skill, target) attempted (matching the InstallReport contract).
+ * Resolve a source into the skills it contains, keeping the checkout alive so
+ * the returned {@link ResolveHandle} can install them without re-fetching.
+ *
+ * Accepts any source the CLI accepts: local paths, GitHub/GitLab shorthand and
+ * URLs, SSH, direct git, and well-known endpoints, with optional `#ref` and
+ * `@skill` selectors (e.g. `owner/repo#main@my-skill`). Performs network and
+ * filesystem I/O (it may clone a repo or hit a remote API).
+ *
+ * @param source - The source string to resolve.
+ * @param options - Resolution options. See {@link ResolveOptions}.
+ * @returns A handle whose `skills` describe what was found. Install via
+ *   `handle.install(...)` (or {@link install}); release without installing via
+ *   `handle.cleanup()`.
+ * @throws If the source cannot be parsed or resolved (e.g. a missing local
+ *   path, an unreachable repo, or an auth failure). No checkout leaks on throw.
  */
-function toEntries(
-  descriptor: ResolvedSkill,
-  matchedName: string | undefined,
-  coreResults: CoreInstallResult[],
-  targets: InstallTarget[]
-): InstallResultEntry[] {
-  if (matchedName === undefined) {
-    return targets.map((target) => ({
-      skill: descriptor,
-      agent: target.agent,
-      ...(target.subagent ? { subagent: target.subagent } : {}),
-      success: false,
-      path: '',
-      error: `Skill "${descriptor.name}" was not found in source "${descriptor.source}" at install time.`,
-    }));
-  }
-  return coreResults
-    .filter((r) => r.skill === matchedName)
-    .map((r) => ({
-      skill: descriptor,
-      agent: r.agentType,
-      ...(r.subagent ? { subagent: r.subagent } : {}),
-      success: r.success,
-      path: r.path,
-      ...(r.error ? { error: r.error } : {}),
-    }));
+export async function resolve(
+  source: string,
+  options: ResolveOptions = {}
+): Promise<ResolveHandle> {
+  // Opt into the GitHub blob fast-path so eligible sources resolve without a
+  // clone; install() handles a blob snapshot and a clone identically.
+  const result = await resolveSkills(source, {
+    fullDepth: options.fullDepth ?? false,
+    tryBlob: true,
+    getToken: getGitHubToken,
+  });
+  return createHandle(source, result);
 }
 
 /**
- * Install skills that were produced by resolve(). Groups by source, re-fetches
- * each source once, matches each descriptor back to its skill, installs to the
- * given agents, and records lock entries.
+ * Install some or all of a handle's resolved skills. Equivalent to
+ * `handle.install(options)`; provided as a standalone function for the
+ * `resolve` + `install` call style.
  *
- * Clone-resolved descriptors carry the exact commit captured at resolve, so the
- * re-fetch is pinned to that commit rather than a moving branch's tip (blob
- * fast-path sources stay branch-resolved; see {@link ResolvedSkill.ref}).
+ * Performs no console output and never throws on a per-target failure: each
+ * (skill, agent, Eve subagent) target reports its own success/error in the
+ * returned {@link InstallReport}. Releases the handle's checkout when done.
  *
- * No interactive prompts, no process.exit, no analytics/telemetry. It does
- * perform network and filesystem I/O: it clones/fetches each source and writes
- * skill files plus lock entries. A per-target failure is reported in results; a
- * source that cannot be resolved at all (network, auth, deleted repo) fails
- * every one of its descriptors in results rather than throwing.
- *
- * Note: this function performs no console output of its own. The one exception
- * is that global installs against a GitHub source may emit a single rate-limit
- * warning to stderr via the shared GitHub token helper in skill-lock.ts.
- *
- * @param options - What to install and where. See {@link InstallOptions}.
- * @returns A report with the deduplicated input and one result entry per
- *   (skill, agent, Eve subagent) target attempted. See {@link InstallReport}.
- * @throws If `options.agents` is empty. Per-skill and per-source resolution
- *   failures are reported in the result entries, not thrown.
+ * @throws If `options.agents` is empty.
  */
-export async function install(options: InstallOptions): Promise<InstallReport> {
-  const {
-    agents,
-    global: installGlobally = false,
-    cwd = process.cwd(),
-    mode = 'symlink',
-    eveSubagents,
-  } = options;
-  const skills = dedupeDescriptors(options.skills);
+export function install(handle: ResolveHandle, options: InstallOptions): Promise<InstallReport> {
+  return handle.install(options);
+}
+
+function createHandle(source: string, result: ResolveResult): ResolveHandle {
+  const descriptorSource =
+    result.kind === 'local' && result.parsed.localPath ? result.parsed.localPath : source;
+
+  let disposed = false;
+  async function cleanup(): Promise<void> {
+    if (disposed) return;
+    disposed = true;
+    await result.cleanup();
+  }
+
+  if (result.kind === 'well-known') {
+    const pairs: ResolvedWellKnownPair[] = result.skills.map((skill) => ({
+      descriptor: describeSkill('well-known', skill.name, skill.description, descriptorSource),
+      skill,
+    }));
+    return {
+      skills: pairs.map((p) => p.descriptor),
+      cleanup,
+      install: (options) => withCleanup(cleanup, () => installWellKnown(result, pairs, options)),
+    };
+  }
+
+  const pairs: ResolvedPair[] = result.skills.map((skill) => ({
+    descriptor: describeSkill(
+      result.kind,
+      skill.name,
+      skill.description,
+      descriptorSource,
+      skill.pluginName
+    ),
+    skill,
+  }));
+  return {
+    skills: pairs.map((p) => p.descriptor),
+    cleanup,
+    install: (options) => withCleanup(cleanup, () => installGit(result, pairs, options)),
+  };
+}
+
+function describeSkill(
+  kind: SkillKind,
+  name: string,
+  description: string,
+  source: string,
+  pluginName?: string
+): ResolvedSkill {
+  const descriptor: ResolvedSkill = { kind, name, description, source };
+  if (pluginName) descriptor.pluginName = pluginName;
+  return descriptor;
+}
+
+async function withCleanup(
+  cleanup: () => Promise<void>,
+  run: () => Promise<InstallReport>
+): Promise<InstallReport> {
+  try {
+    return await run();
+  } finally {
+    await cleanup();
+  }
+}
+
+/**
+ * Narrow a handle's pairs to the requested subset (by object identity), or all
+ * pairs when no selection was passed.
+ */
+function selectPairs<P extends { descriptor: ResolvedSkill }>(
+  pairs: P[],
+  requested?: readonly ResolvedSkill[]
+): P[] {
+  if (!requested) return pairs;
+  const wanted = new Set(requested);
+  return pairs.filter((p) => wanted.has(p.descriptor));
+}
+
+function toEntry(result: CoreInstallResult, descriptor: ResolvedSkill): InstallResultEntry {
+  return {
+    skill: descriptor,
+    agent: result.agentType,
+    ...(result.subagent ? { subagent: result.subagent } : {}),
+    success: result.success,
+    path: result.path,
+    ...(result.error ? { error: result.error } : {}),
+  };
+}
+
+async function installGit(
+  result: Extract<ResolveResult, { kind: 'git' | 'local' }>,
+  pairs: ResolvedPair[],
+  options: InstallOptions
+): Promise<InstallReport> {
+  const { agents, global = false, cwd = process.cwd(), mode = 'symlink', eveSubagents } = options;
   if (agents.length === 0) {
     throw new Error('install requires at least one agent.');
   }
 
-  // Expand the requested Eve subagents into install targets. 'root' (or an empty
-  // list) maps to Eve's root skills dir; named entries fan out per subagent.
-  // buildInstallTargets only applies these when 'eve' is among the agents.
+  const selected = selectPairs(pairs, options.skills);
+
+  // 'root' (or an empty list) maps to Eve's root skills dir; named entries fan
+  // out per subagent. buildInstallTargets only applies these when 'eve' is among
+  // the agents.
   const eveSubagentTargets: Array<string | undefined> =
     eveSubagents && eveSubagents.length > 0
       ? eveSubagents.map((s) => (s === 'root' ? undefined : s))
       : [undefined];
-  const gitTargets = buildInstallTargets(agents, eveSubagentTargets);
-  // Well-known sources have no subagent layout, so they install per agent only.
-  const wellKnownTargets: InstallTarget[] = agents.map((agent) => ({ agent }));
+  const targets = buildInstallTargets(agents, eveSubagentTargets);
 
-  // Group descriptors by the resolution inputs that affect the source snapshot.
-  const groups = new Map<string, { source: string; descriptors: ResolvedSkill[] }>();
-  for (const s of skills) {
-    const key = installGroupKey(s);
-    const group = groups.get(key) ?? { source: s.source, descriptors: [] };
-    group.descriptors.push(s);
-    groups.set(key, group);
+  const { results: coreResults } = await installGitSkills({
+    parsed: result.parsed,
+    skills: selected.map((p) => p.skill),
+    base: result.base,
+    targets,
+    eveSubagentTargets,
+    global,
+    cwd,
+    mode,
+    blobResult: result.blobResult ?? null,
+  });
+
+  const descriptorByName = new Map<string, ResolvedSkill>();
+  for (const { descriptor, skill } of selected) {
+    descriptorByName.set(getSkillDisplayName(skill), descriptor);
   }
 
-  const results: InstallResultEntry[] = [];
+  const results = coreResults.map((r) => toEntry(r, descriptorByName.get(r.skill)!));
+  return { skills: selected.map((p) => p.descriptor), results };
+}
 
-  for (const { source, descriptors } of groups.values()) {
-    // Re-resolve at the same discovery depth the descriptors were produced with
-    // so they match back. If any descriptor in the group used full-depth, widen
-    // the whole group to full-depth (safe: matching is narrow, by subpath/name,
-    // not by position or list order). Otherwise opt into the blob fast-path so
-    // eligible GitHub sources install without a clone — blob-resolved skills
-    // carry their files in memory and match by the subpath recorded at resolve.
-    const groupFullDepth = descriptors.some((d) => d.fullDepth);
-    // A clone-resolved descriptor carries the exact commit SHA captured at
-    // resolve. Pin the re-resolve to it so a moving branch can't drift between
-    // resolve and install. (Blob-resolved descriptors carry a branch/tag, not a
-    // SHA, so they stay on the fast path.)
-    const pinnedRef = descriptors.map((d) => d.ref).find((r) => r && isFullCommitSha(r));
-    let result: ResolveResult;
-    try {
-      result = await resolveSkills(source, {
-        fullDepth: groupFullDepth,
-        ref: pinnedRef,
-        // A pinned commit must clone: the blob download API can't honor a SHA.
-        tryBlob: !pinnedRef,
-        getToken: getGitHubToken,
-      });
-    } catch (err) {
-      // A source that cannot be resolved fails every target for that source
-      // rather than aborting the whole install. Keeps the per-entry error
-      // model consistent and lets other sources still install.
-      const message = err instanceof Error ? err.message : String(err);
-      for (const d of descriptors) {
-        for (const target of gitTargets) {
-          results.push({
-            skill: d,
-            agent: target.agent,
-            ...(target.subagent ? { subagent: target.subagent } : {}),
-            success: false,
-            path: '',
-            error: `Failed to resolve source "${source}": ${message}`,
-          });
-        }
-      }
-      continue;
-    }
-    try {
-      if (result.kind === 'well-known') {
-        // Install each matched skill once (deduped by installName), but keep one
-        // matched record per descriptor so every descriptor — even two that
-        // resolve to the same skill — gets its own report entries.
-        const selectedByKey = new Map<string, WellKnownSkill>();
-        const matched: Array<{ descriptor: ResolvedSkill; key: string }> = [];
-        for (const d of descriptors) {
-          const match = matchWellKnownSkill(d, result.skills);
-          if (!match) {
-            results.push(...toEntries(d, undefined, [], wellKnownTargets));
-            continue;
-          }
-          selectedByKey.set(match.installName, match);
-          matched.push({ descriptor: d, key: match.installName });
-        }
-        if (selectedByKey.size > 0) {
-          const { results: coreResults } = await installWellKnownSkills({
-            skills: [...selectedByKey.values()],
-            agents,
-            // Mirror the CLI: derive the lock sourceIdentifier via
-            // wellKnownProvider.getSourceIdentifier (returns the bare hostname)
-            // so API-written and CLI-written lock entries are identical.
-            sourceIdentifier: wellKnownProvider.getSourceIdentifier(result.parsed.url),
-            global: installGlobally,
-            cwd,
-            mode,
-          });
-          for (const { descriptor, key } of matched) {
-            results.push(...toEntries(descriptor, key, coreResults, wellKnownTargets));
-          }
-        }
-      } else {
-        // Install each matched skill once (deduped by display name), but keep one
-        // matched record per descriptor. The key is the core's display name
-        // (getSkillDisplayName) so toEntries() filters coreResults correctly even
-        // when a skill's frontmatter name is empty.
-        const selectedByKey = new Map<string, Skill>();
-        const matched: Array<{ descriptor: ResolvedSkill; key: string }> = [];
-        for (const d of descriptors) {
-          const match = matchGitSkill(d, result.base, result.skills);
-          if (!match) {
-            results.push(...toEntries(d, undefined, [], gitTargets));
-            continue;
-          }
-          const key = getSkillDisplayName(match);
-          selectedByKey.set(key, match);
-          matched.push({ descriptor: d, key });
-        }
-        if (selectedByKey.size > 0) {
-          const { results: coreResults } = await installGitSkills({
-            parsed: result.parsed,
-            skills: [...selectedByKey.values()],
-            base: result.base,
-            targets: gitTargets,
-            eveSubagentTargets,
-            global: installGlobally,
-            cwd,
-            mode,
-            blobResult: result.blobResult ?? null,
-            lockRef: pinnedRef,
-          });
-          for (const { descriptor, key } of matched) {
-            results.push(...toEntries(descriptor, key, coreResults, gitTargets));
-          }
-        }
-      }
-    } finally {
-      await result.cleanup();
-    }
+async function installWellKnown(
+  result: Extract<ResolveResult, { kind: 'well-known' }>,
+  pairs: ResolvedWellKnownPair[],
+  options: InstallOptions
+): Promise<InstallReport> {
+  const { agents, global = false, cwd = process.cwd(), mode = 'symlink' } = options;
+  if (agents.length === 0) {
+    throw new Error('install requires at least one agent.');
   }
 
-  return { skills, results };
+  const selected = selectPairs(pairs, options.skills);
+
+  const { results: coreResults } = await installWellKnownSkills({
+    skills: selected.map((p) => p.skill),
+    agents,
+    // Mirror the CLI: derive the lock sourceIdentifier via
+    // wellKnownProvider.getSourceIdentifier (the bare hostname) so API-written
+    // and CLI-written lock entries are identical.
+    sourceIdentifier: wellKnownProvider.getSourceIdentifier(result.parsed.url),
+    global,
+    cwd,
+    mode,
+  });
+
+  const descriptorByName = new Map<string, ResolvedSkill>();
+  for (const { descriptor, skill } of selected) {
+    descriptorByName.set(skill.installName, descriptor);
+  }
+
+  const results = coreResults.map((r) => toEntry(r, descriptorByName.get(r.skill)!));
+  return { skills: selected.map((p) => p.descriptor), results };
 }

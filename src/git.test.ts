@@ -33,22 +33,6 @@ function createGitClientMock(clone: ReturnType<typeof vi.fn>) {
   return client;
 }
 
-function createCommitGitClientMock(options: {
-  init?: ReturnType<typeof vi.fn>;
-  addRemote?: ReturnType<typeof vi.fn>;
-  fetch?: ReturnType<typeof vi.fn>;
-  checkout?: ReturnType<typeof vi.fn>;
-}) {
-  const client = {
-    init: options.init ?? vi.fn().mockResolvedValue(undefined),
-    addRemote: options.addRemote ?? vi.fn().mockResolvedValue(undefined),
-    fetch: options.fetch ?? vi.fn().mockResolvedValue(undefined),
-    checkout: options.checkout ?? vi.fn().mockResolvedValue(undefined),
-    env: vi.fn(() => client),
-  };
-  return client;
-}
-
 function mockExecFileSuccess(stdout = '', stderr = '') {
   execFileMock.mockImplementationOnce(
     (_file: string, _args: string[], _options: unknown, callback: (...args: unknown[]) => void) => {
@@ -141,39 +125,6 @@ describe('git clone fallbacks', () => {
       expect.any(Object),
       expect.any(Function)
     );
-  });
-
-  it('falls back to gh repo clone before SSH when pinning a GitHub commit', async () => {
-    const sha = '0123456789abcdef0123456789abcdef01234567';
-    const primaryFetch = vi.fn().mockRejectedValue(new Error('fatal: Authentication failed'));
-    const ghFetch = vi.fn().mockResolvedValue(undefined);
-    const ghCheckout = vi.fn().mockResolvedValue(undefined);
-
-    simpleGitMock
-      .mockReturnValueOnce(createCommitGitClientMock({ fetch: primaryFetch }))
-      .mockReturnValueOnce(createCommitGitClientMock({ fetch: ghFetch, checkout: ghCheckout }));
-    mockExecFileSuccess('Git operations protocol: https\n');
-    mockExecFileSuccess();
-
-    const tempDir = await cloneRepo('https://github.com/Giphy/giphy-codex-skills.git', sha);
-    createdDirs.push(tempDir);
-
-    expect(execFileMock).toHaveBeenNthCalledWith(
-      1,
-      'gh',
-      ['auth', 'status', '-h', 'github.com'],
-      expect.any(Object),
-      expect.any(Function)
-    );
-    expect(execFileMock).toHaveBeenNthCalledWith(
-      2,
-      'gh',
-      ['repo', 'clone', 'Giphy/giphy-codex-skills', tempDir, '--', '--no-checkout', '--depth=1'],
-      expect.any(Object),
-      expect.any(Function)
-    );
-    expect(ghFetch).toHaveBeenCalledWith(['--depth', '1', 'origin', sha]);
-    expect(ghCheckout).toHaveBeenCalledWith(['--force', 'FETCH_HEAD']);
   });
 
   it('falls back to SSH when gh clone is unavailable or fails', async () => {
