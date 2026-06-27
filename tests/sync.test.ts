@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { existsSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { runCli } from '../src/test-utils.ts';
+import { runCli, AGENT_ENV_OVERRIDES } from '../src/test-utils.ts';
 
 describe('experimental_sync command', () => {
   let testDir: string;
@@ -221,7 +221,9 @@ description: Test force
     });
 
     it('should show experimental_sync in banner', () => {
-      const result = runCli([]);
+      // Blank agent-detection env so the banner is not suppressed when the suite
+      // itself runs inside an agent.
+      const result = runCli([], undefined, AGENT_ENV_OVERRIDES);
       expect(result.stdout).toContain('experimental_sync');
     });
   });

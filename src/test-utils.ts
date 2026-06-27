@@ -5,6 +5,37 @@ import { stripTerminalEscapes } from './sanitize.ts';
 // const PROJECT_ROOT = join(import.meta.dirname, '..');
 const CLI_PATH = join(import.meta.dirname, 'cli.ts');
 
+/**
+ * Env vars @vercel/detect-agent reads to decide it is running inside an AI
+ * agent. The integration tests spawn the real CLI, which inherits this
+ * process's environment, so when the suite itself runs inside an agent (Claude
+ * Code, Cursor, Codex, etc.) the CLI detects an agent and suppresses the
+ * human-facing banner and interactive prompts, breaking any test that asserts
+ * them. Blanking these vars gives a deterministic non-agent baseline; setting an
+ * already-absent var to '' is a no-op, so this is safe in plain CI too. Keep in
+ * sync with @vercel/detect-agent's determineAgent().
+ */
+export const AGENT_ENV_OVERRIDES: Record<string, string> = {
+  AI_AGENT: '',
+  ANTIGRAVITY_AGENT: '',
+  AUGMENT_AGENT: '',
+  CLAUDE_CODE: '',
+  CLAUDE_CODE_IS_COWORK: '',
+  CLAUDECODE: '',
+  CODEX_CI: '',
+  CODEX_SANDBOX: '',
+  CODEX_THREAD_ID: '',
+  COPILOT_ALLOW_ALL: '',
+  COPILOT_GITHUB_TOKEN: '',
+  COPILOT_MODEL: '',
+  CURSOR_AGENT: '',
+  CURSOR_EXTENSION_HOST_ROLE: '',
+  CURSOR_TRACE_ID: '',
+  GEMINI_CLI: '',
+  OPENCODE_CLIENT: '',
+  REPL_ID: '',
+};
+
 export function stripAnsi(str: string): string {
   return stripTerminalEscapes(str);
 }
@@ -61,6 +92,9 @@ export function runCliWithInput(
       cwd,
       input: input + '\n',
       stdio: ['pipe', 'pipe', 'pipe'],
+      // Interactive tests pipe answers to prompts, which the CLI only shows in
+      // non-agent mode, so always neutralize agent detection here.
+      env: { ...process.env, ...AGENT_ENV_OVERRIDES },
     });
     return { stdout: stripAnsi(output), stderr: '', exitCode: 0 };
   } catch (error: any) {
