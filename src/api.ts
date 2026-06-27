@@ -109,12 +109,14 @@ function candidateSubpath(base: string | undefined, skill: Skill): string | unde
 }
 
 function toDescriptors(source: string, result: ResolveResult, fullDepth: boolean): ResolvedSkill[] {
+  const descriptorSource =
+    result.kind === 'local' && result.parsed.localPath ? result.parsed.localPath : source;
   if (result.kind === 'well-known') {
     return result.skills.map((s) => ({
       kind: 'well-known' as const,
       name: s.name,
       description: s.description,
-      source,
+      source: descriptorSource,
       installName: s.installName,
     }));
   }
@@ -123,7 +125,7 @@ function toDescriptors(source: string, result: ResolveResult, fullDepth: boolean
       kind: result.kind,
       name: s.name,
       description: s.description,
-      source,
+      source: descriptorSource,
     };
     // Prefer the exact commit the clone checked out (pins a later install);
     // fall back to the source's own ref for blob-resolved skills.
@@ -244,12 +246,16 @@ function dedupeDescriptors(skills: ResolvedSkill[]): ResolvedSkill[] {
   const seen = new Set<string>();
   const out: ResolvedSkill[] = [];
   for (const s of skills) {
-    const key = `${s.source}::${s.kind}::${s.subpath ?? s.installName ?? s.name}`;
+    const key = `${s.source}::${s.kind}::${s.ref ?? ''}::${s.subpath ?? s.installName ?? s.name}`;
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(s);
   }
   return out;
+}
+
+function installGroupKey(skill: ResolvedSkill): string {
+  return `${skill.source}::${skill.kind}::${skill.ref ?? ''}::${skill.fullDepth ? 'full' : 'normal'}`;
 }
 
 function matchGitSkill(
@@ -361,17 +367,18 @@ export async function install(options: InstallOptions): Promise<InstallReport> {
   // Well-known sources have no subagent layout, so they install per agent only.
   const wellKnownTargets: InstallTarget[] = agents.map((agent) => ({ agent }));
 
-  // Group descriptors by source string.
-  const groups = new Map<string, ResolvedSkill[]>();
+  // Group descriptors by the resolution inputs that affect the source snapshot.
+  const groups = new Map<string, { source: string; descriptors: ResolvedSkill[] }>();
   for (const s of skills) {
-    const arr = groups.get(s.source) ?? [];
-    arr.push(s);
-    groups.set(s.source, arr);
+    const key = installGroupKey(s);
+    const group = groups.get(key) ?? { source: s.source, descriptors: [] };
+    group.descriptors.push(s);
+    groups.set(key, group);
   }
 
   const results: InstallResultEntry[] = [];
 
-  for (const [source, descriptors] of groups) {
+  for (const { source, descriptors } of groups.values()) {
     // Re-resolve at the same discovery depth the descriptors were produced with
     // so they match back. If any descriptor in the group used full-depth, widen
     // the whole group to full-depth (safe: matching is narrow, by subpath/name,
@@ -394,40 +401,23 @@ export async function install(options: InstallOptions): Promise<InstallReport> {
         getToken: getGitHubToken,
       });
     } catch (err) {
-      // Pinning to an exact commit can fail on hosts that reject a SHA fetch.
-      // Degrade gracefully to the source's own ref before giving up.
-      let recovered: ResolveResult | undefined;
-      if (pinnedRef) {
-        try {
-          recovered = await resolveSkills(source, {
-            fullDepth: groupFullDepth,
-            tryBlob: true,
-            getToken: getGitHubToken,
+      // A source that cannot be resolved fails every target for that source
+      // rather than aborting the whole install. Keeps the per-entry error
+      // model consistent and lets other sources still install.
+      const message = err instanceof Error ? err.message : String(err);
+      for (const d of descriptors) {
+        for (const target of gitTargets) {
+          results.push({
+            skill: d,
+            agent: target.agent,
+            ...(target.subagent ? { subagent: target.subagent } : {}),
+            success: false,
+            path: '',
+            error: `Failed to resolve source "${source}": ${message}`,
           });
-        } catch {
-          // Fall through to the failure fan-out below with the original error.
         }
       }
-      if (!recovered) {
-        // A source that cannot be resolved fails every target for that source
-        // rather than aborting the whole install. Keeps the per-entry error
-        // model consistent and lets other sources still install.
-        const message = err instanceof Error ? err.message : String(err);
-        for (const d of descriptors) {
-          for (const target of gitTargets) {
-            results.push({
-              skill: d,
-              agent: target.agent,
-              ...(target.subagent ? { subagent: target.subagent } : {}),
-              success: false,
-              path: '',
-              error: `Failed to resolve source "${source}": ${message}`,
-            });
-          }
-        }
-        continue;
-      }
-      result = recovered;
+      continue;
     }
     try {
       if (result.kind === 'well-known') {
@@ -489,6 +479,7 @@ export async function install(options: InstallOptions): Promise<InstallReport> {
             cwd,
             mode,
             blobResult: result.blobResult ?? null,
+            lockRef: pinnedRef,
           });
           for (const { descriptor, key } of matched) {
             results.push(...toEntries(descriptor, key, coreResults, gitTargets));

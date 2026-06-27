@@ -48,74 +48,76 @@ describe('resolveSkills', () => {
   });
 });
 
-it('installs a local skill (copy mode) and records a project lock entry', async () => {
-  const testDir = join(
-    tmpdir(),
-    `skills-core-install-test-${Date.now()}-${Math.random().toString(36).slice(2)}`
-  );
-  mkdirSync(testDir, { recursive: true });
+describe('install cores', () => {
+  it('installs a local skill (copy mode) and records a project lock entry', async () => {
+    const testDir = join(
+      tmpdir(),
+      `skills-core-install-test-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    );
+    mkdirSync(testDir, { recursive: true });
 
-  try {
-    writeSkill(join(testDir, 'skills', 'gamma'), 'gamma', 'Third skill');
-    const dest = join(testDir, 'project');
-    mkdirSync(dest, { recursive: true });
+    try {
+      writeSkill(join(testDir, 'skills', 'gamma'), 'gamma', 'Third skill');
+      const dest = join(testDir, 'project');
+      mkdirSync(dest, { recursive: true });
 
-    const parsed = parseSource(testDir);
-    const skills = await discoverSkills(parsed.localPath!, parsed.subpath, {});
-    const { results } = await installGitSkills({
-      parsed,
-      skills,
-      base: parsed.localPath!,
-      targets: buildInstallTargets(['claude-code'], [undefined]),
-      cwd: dest,
-      mode: 'copy',
-    });
+      const parsed = parseSource(testDir);
+      const skills = await discoverSkills(parsed.localPath!, parsed.subpath, {});
+      const { results } = await installGitSkills({
+        parsed,
+        skills,
+        base: parsed.localPath!,
+        targets: buildInstallTargets(['claude-code'], [undefined]),
+        cwd: dest,
+        mode: 'copy',
+      });
 
-    expect(results.every((r) => r.success)).toBe(true);
-    // Copy-mode project install writes claude-code skills under .claude/skills/<name>
-    // relative to the passed cwd (dest).
-    expect(existsSync(join(dest, '.claude', 'skills', 'gamma', 'SKILL.md'))).toBe(true);
-    // skills-lock.json for the project scope is written under dest.
-    expect(existsSync(join(dest, 'skills-lock.json'))).toBe(true);
-  } finally {
-    if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
-  }
-});
+      expect(results.every((r) => r.success)).toBe(true);
+      // Copy-mode project install writes claude-code skills under .claude/skills/<name>
+      // relative to the passed cwd (dest).
+      expect(existsSync(join(dest, '.claude', 'skills', 'gamma', 'SKILL.md'))).toBe(true);
+      // skills-lock.json for the project scope is written under dest.
+      expect(existsSync(join(dest, 'skills-lock.json'))).toBe(true);
+    } finally {
+      if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
+    }
+  });
 
-it('installs a well-known skill (copy mode)', async () => {
-  const testDir = join(
-    tmpdir(),
-    `skills-core-wk-test-${Date.now()}-${Math.random().toString(36).slice(2)}`
-  );
-  mkdirSync(testDir, { recursive: true });
+  it('installs a well-known skill (copy mode)', async () => {
+    const testDir = join(
+      tmpdir(),
+      `skills-core-wk-test-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    );
+    mkdirSync(testDir, { recursive: true });
 
-  try {
-    const dest = join(testDir, 'wk-project');
-    mkdirSync(dest, { recursive: true });
-    const skill: WellKnownSkill = {
-      name: 'delta',
-      description: 'WK skill',
-      content: `---\nname: delta\ndescription: WK skill\n---\n\n# delta\n`,
-      installName: 'delta',
-      sourceUrl: 'https://example.com/.well-known/agent-skills/delta',
-      files: new Map([['SKILL.md', `---\nname: delta\ndescription: WK skill\n---\n`]]),
-      indexEntry: { name: 'delta', description: 'WK skill', files: ['SKILL.md'] },
-    } as WellKnownSkill;
+    try {
+      const dest = join(testDir, 'wk-project');
+      mkdirSync(dest, { recursive: true });
+      const skill: WellKnownSkill = {
+        name: 'delta',
+        description: 'WK skill',
+        content: `---\nname: delta\ndescription: WK skill\n---\n\n# delta\n`,
+        installName: 'delta',
+        sourceUrl: 'https://example.com/.well-known/agent-skills/delta',
+        files: new Map([['SKILL.md', `---\nname: delta\ndescription: WK skill\n---\n`]]),
+        indexEntry: { name: 'delta', description: 'WK skill', files: ['SKILL.md'] },
+      } as WellKnownSkill;
 
-    const { results } = await installWellKnownSkills({
-      skills: [skill],
-      agents: ['claude-code'],
-      sourceIdentifier: 'example.com',
-      cwd: dest,
-      mode: 'copy',
-    });
-    expect(results.every((r) => r.success)).toBe(true);
-    // Copy-mode project install writes claude-code skills under .claude/skills/<name>
-    // relative to the passed cwd (dest).
-    expect(existsSync(join(dest, '.claude', 'skills', 'delta', 'SKILL.md'))).toBe(true);
-  } finally {
-    if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
-  }
+      const { results } = await installWellKnownSkills({
+        skills: [skill],
+        agents: ['claude-code'],
+        sourceIdentifier: 'example.com',
+        cwd: dest,
+        mode: 'copy',
+      });
+      expect(results.every((r) => r.success)).toBe(true);
+      // Copy-mode project install writes claude-code skills under .claude/skills/<name>
+      // relative to the passed cwd (dest).
+      expect(existsSync(join(dest, '.claude', 'skills', 'delta', 'SKILL.md'))).toBe(true);
+    } finally {
+      if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('getLockSource', () => {

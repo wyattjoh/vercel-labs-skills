@@ -1,5 +1,5 @@
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { existsSync, rmSync, mkdirSync, writeFileSync, readFileSync } from 'fs';
+import { existsSync, rmSync, mkdirSync, writeFileSync, readFileSync, realpathSync } from 'fs';
 import { execFileSync } from 'child_process';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -43,6 +43,34 @@ describe('resolve', () => {
     expect(alpha.subpath).toBe('skills/alpha');
     // Descriptor must survive JSON round-trip (no live handles).
     expect(JSON.parse(JSON.stringify(alpha))).toEqual(alpha);
+  });
+
+  it('stores an absolute source for relative local paths', async () => {
+    const relativeName = './relative-source';
+    const sourceDir = join(testDir, relativeName);
+    const installDir = join(testDir, 'install-target');
+    mkdirSync(installDir, { recursive: true });
+    writeSkill(join(sourceDir, 'skills', 'alpha'), 'alpha', 'First skill');
+
+    const originalCwd = process.cwd();
+    try {
+      process.chdir(testDir);
+      const skills = await resolve(relativeName);
+      expect(skills[0]!.source).toBe(realpathSync(sourceDir));
+
+      process.chdir(tmpdir());
+      const report = await install({
+        skills,
+        agents: ['claude-code'],
+        cwd: installDir,
+        mode: 'copy',
+      });
+
+      expect(report.results.every((r) => r.success)).toBe(true);
+      expect(existsSync(join(installDir, '.claude', 'skills', 'alpha', 'SKILL.md'))).toBe(true);
+    } finally {
+      process.chdir(originalCwd);
+    }
   });
 });
 
@@ -355,6 +383,84 @@ describe('ref pinning (clone path)', () => {
     const reresolved = await resolve(source);
     expect(reresolved[0]!.description).toBe('v2');
   }, 30000); // real git clones over the local transport; generous under parallel load
+
+  it('preserves descriptors for the same skill captured at different commits', async () => {
+    git(['init', '-q', '--bare', '--initial-branch=main'], bare);
+    git(['config', 'uploadpack.allowReachableSHA1InWant', 'true'], bare);
+
+    git(['init', '-q', '--initial-branch=main'], work);
+    git(['config', 'user.email', 't@e.st'], work);
+    git(['config', 'user.name', 'Test'], work);
+    git(['remote', 'add', 'origin', bare], work);
+
+    writeSkill(join(work, 'skills', 'alpha'), 'alpha', 'v1');
+    git(['add', '.'], work);
+    git(['commit', '-q', '-m', 'v1'], work);
+    git(['push', '-q', 'origin', 'main'], work);
+
+    const source = `file://${bare}`;
+    const alphaV1 = (await resolve(source))[0]!;
+
+    writeSkill(join(work, 'skills', 'alpha'), 'alpha', 'v2');
+    git(['add', '.'], work);
+    git(['commit', '-q', '-m', 'v2'], work);
+    git(['push', '-q', 'origin', 'main'], work);
+
+    const alphaV2 = (await resolve(source))[0]!;
+    expect(alphaV1.ref).not.toBe(alphaV2.ref);
+
+    const report = await install({
+      skills: [alphaV1, alphaV2],
+      agents: ['claude-code'],
+      cwd: dest,
+      mode: 'copy',
+    });
+
+    expect(report.skills).toHaveLength(2);
+    expect(report.results).toHaveLength(2);
+    expect(report.results.every((r) => r.success)).toBe(true);
+  }, 30000);
+
+  it('installs descriptors from the same source using each descriptor pinned ref', async () => {
+    git(['init', '-q', '--bare', '--initial-branch=main'], bare);
+    git(['config', 'uploadpack.allowReachableSHA1InWant', 'true'], bare);
+
+    git(['init', '-q', '--initial-branch=main'], work);
+    git(['config', 'user.email', 't@e.st'], work);
+    git(['config', 'user.name', 'Test'], work);
+    git(['remote', 'add', 'origin', bare], work);
+
+    writeSkill(join(work, 'skills', 'alpha'), 'alpha', 'v1');
+    git(['add', '.'], work);
+    git(['commit', '-q', '-m', 'v1'], work);
+    git(['push', '-q', 'origin', 'main'], work);
+
+    const source = `file://${bare}`;
+    const alphaV1 = (await resolve(source))[0]!;
+
+    writeSkill(join(work, 'skills', 'beta'), 'beta', 'v2');
+    git(['add', '.'], work);
+    git(['commit', '-q', '-m', 'v2'], work);
+    git(['push', '-q', 'origin', 'main'], work);
+
+    const betaV2 = (await resolve(source)).find((skill) => skill.name === 'beta')!;
+
+    const report = await install({
+      skills: [alphaV1, betaV2],
+      agents: ['claude-code'],
+      cwd: dest,
+      mode: 'copy',
+    });
+
+    expect(report.results).toHaveLength(2);
+    expect(report.results.every((r) => r.success)).toBe(true);
+    expect(readFileSync(join(dest, '.claude', 'skills', 'alpha', 'SKILL.md'), 'utf8')).toContain(
+      'description: v1'
+    );
+    expect(readFileSync(join(dest, '.claude', 'skills', 'beta', 'SKILL.md'), 'utf8')).toContain(
+      'description: v2'
+    );
+  }, 30000);
 });
 
 describe('eve subagents', () => {
@@ -419,4 +525,43 @@ describe('eve subagents', () => {
     expect(report.results[0]!.subagent).toBeUndefined();
     expect(report.results[0]!.success).toBe(true);
   });
+
+  it('installs a root-level cloned skill into named Eve subagents', async () => {
+    const bare = join(srcDir, 'remote.git');
+    const work = join(srcDir, 'work');
+    mkdirSync(bare, { recursive: true });
+    git(['init', '-q', '--bare', '--initial-branch=main'], bare);
+    git(['config', 'uploadpack.allowReachableSHA1InWant', 'true'], bare);
+
+    mkdirSync(work, { recursive: true });
+    git(['init', '-q', '--initial-branch=main'], work);
+    git(['config', 'user.email', 't@e.st'], work);
+    git(['config', 'user.name', 'Test'], work);
+    git(['remote', 'add', 'origin', bare], work);
+    writeSkill(work, 'root-skill', 'Root level skill');
+    git(['add', '.'], work);
+    git(['commit', '-q', '-m', 'root skill'], work);
+    git(['push', '-q', 'origin', 'main'], work);
+
+    const resolved = await resolve(`file://${bare}`);
+    expect(resolved[0]!.subpath).toBeUndefined();
+
+    const report = await install({
+      skills: resolved,
+      agents: ['eve'],
+      eveSubagents: ['research'],
+      cwd: destDir,
+      mode: 'copy',
+    });
+
+    expect(report.results).toHaveLength(1);
+    expect(report.results[0]!.success).toBe(true);
+    expect(report.results[0]!.subagent).toBe('research');
+    expect(
+      existsSync(
+        join(destDir, 'agent', 'subagents', 'research', 'skills', 'root-skill', 'SKILL.md')
+      )
+    ).toBe(true);
+    expect(existsSync(join(destDir, 'agent', 'skills', 'root-skill', 'SKILL.md'))).toBe(false);
+  }, 30000);
 });

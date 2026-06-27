@@ -266,6 +266,10 @@ export interface InstallGitSkillsArgs {
   mode?: InstallMode;
   eveSubagentTargets?: Array<string | undefined>;
   blobResult?: BlobInstallResult | null;
+  /**
+   * Ref that was actually resolved for this install, used for lock metadata.
+   */
+  lockRef?: string;
 }
 
 export async function installGitSkills(
@@ -281,7 +285,9 @@ export async function installGitSkills(
     mode: installMode = 'symlink',
     eveSubagentTargets = [undefined],
     blobResult = null,
+    lockRef,
   } = args;
+  const effectiveRef = lockRef ?? parsed.ref;
   const tempDir = parsed.type !== 'local' ? base : undefined;
 
   const results: CoreInstallResult[] = [];
@@ -301,7 +307,7 @@ export async function installGitSkills(
         result = await installBlobSkillForAgent(
           { installName: skill.name, files: [{ path: 'SKILL.md', contents: skill.rawContent }] },
           agent,
-          { global: installGlobally, cwd, mode: installMode }
+          { global: installGlobally, cwd, mode: installMode, eveSubagent: subagent }
         );
       } else {
         result = await installSkillForAgent(skill, agent, {
@@ -350,7 +356,7 @@ export async function installGitSkills(
     const successfulSkillNames = new Set(successful.map((r) => r.skill));
     let cachedTree: Awaited<ReturnType<typeof fetchRepoTree>> | undefined;
     if (parsed.type === 'github' && !blobResult) {
-      cachedTree = await fetchRepoTree(normalizedSource, parsed.ref, getGitHubToken);
+      cachedTree = await fetchRepoTree(normalizedSource, effectiveRef, getGitHubToken);
     }
     for (const skill of selectedSkills) {
       const skillDisplayName = getSkillDisplayName(skill);
@@ -373,7 +379,7 @@ export async function installGitSkills(
           source: lockSource || normalizedSource,
           sourceType: parsed.type,
           sourceUrl: parsed.url,
-          ref: parsed.ref,
+          ref: effectiveRef,
           skillPath: skillPathValue,
           skillFolderHash,
           pluginName: skill.pluginName,
@@ -407,7 +413,7 @@ export async function installGitSkills(
           skill.name,
           {
             source: lockSource || parsed.url,
-            ref: parsed.ref,
+            ref: effectiveRef,
             sourceType: parsed.type,
             ...(skillPathValue && { skillPath: skillPathValue }),
             computedHash,

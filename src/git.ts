@@ -177,6 +177,41 @@ async function tryGhClone(repo: GitHubRepoInfo, tempDir: string, ref?: string): 
   return true;
 }
 
+async function tryGhCloneAtCommit(
+  repo: GitHubRepoInfo,
+  tempDir: string,
+  sha: string
+): Promise<boolean> {
+  let cloneTarget = repo.slug;
+
+  try {
+    const { stdout, stderr } = await execFileAsync('gh', ['auth', 'status', '-h', 'github.com'], {
+      timeout: 5000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    });
+    const statusOutput = `${stdout}${stderr}`;
+    if (/Git operations protocol:\s+ssh/i.test(statusOutput)) {
+      cloneTarget = repo.sshUrl;
+    }
+  } catch {
+    return false;
+  }
+
+  await execFileAsync(
+    'gh',
+    ['repo', 'clone', cloneTarget, tempDir, '--', '--no-checkout', '--depth=1'],
+    {
+      timeout: CLONE_TIMEOUT_MS,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    }
+  );
+
+  const git = createGitClient(undefined, tempDir);
+  await git.fetch(['--depth', '1', 'origin', sha]);
+  await git.checkout(['--force', 'FETCH_HEAD']);
+  return true;
+}
+
 function buildGitHubAuthError(url: string, repo: GitHubRepoInfo | null, message: string): string {
   if (repo && isGitHubSsoAuthError(message)) {
     return (
@@ -234,6 +269,15 @@ async function cloneAtCommit(url: string, sha: string): Promise<string> {
     const isAuthError = isAuthFailure(errorMessage);
 
     if (isAuthError && repo && isGitHubHttpsCloneUrl(url)) {
+      try {
+        await resetTempDir(tempDir);
+        if (await tryGhCloneAtCommit(repo, tempDir, sha)) {
+          return tempDir;
+        }
+      } catch {
+        // Fall through to SSH retry.
+      }
+
       try {
         await resetTempDir(tempDir);
         await fetchCommit(repo.sshUrl, tempDir, sha, {
