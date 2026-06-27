@@ -14,45 +14,71 @@ import { getGitHubToken } from './skill-lock.ts';
 import type { BlobSkill } from './blob.ts';
 import type { AgentType, Skill } from './types.ts';
 
-export type { AgentType, Skill } from './types.ts';
+export type { AgentType } from './types.ts';
 export type { SkillKind } from './install-core.ts';
 
 /**
- * A serializable descriptor for a skill discovered by resolve(). It carries its
- * own origin so install() can re-fetch it later without a live temp directory.
+ * A serializable descriptor for a single skill discovered by {@link resolve}.
+ *
+ * It carries its own origin so {@link install} can re-fetch it later without a
+ * live temp directory, which means a descriptor (or an array of them) can be
+ * JSON-serialized, stored, or sent across a process boundary between the
+ * resolve and install steps.
+ *
+ * Fields fall into two groups:
+ * - Display metadata (`kind`, `name`, `description`, `source`, `ref`,
+ *   `pluginName`): safe for integrators to read and surface in their own UI so
+ *   a user can decide what to install.
+ * - Matching internals (`subpath`, `fullDepth`, `installName`): used by
+ *   {@link install} to match a descriptor back to its skill after re-resolving
+ *   the source. Treat these as opaque; do not synthesize or mutate them.
  */
 export interface ResolvedSkill {
+  /** How the source was resolved: a git repo, a local path, or a well-known endpoint. */
   kind: SkillKind;
+  /** Display name of the skill, from its SKILL.md frontmatter. */
   name: string;
+  /** One-line description of the skill, from its SKILL.md frontmatter. */
   description: string;
   /** The source string this skill was resolved from. */
   source: string;
   /**
-   * git/local: the ref baked into `source` at resolve time, recorded for
-   * reference. install() re-fetches by following `source` (which carries this
-   * ref), so a moving branch is re-resolved to its current tip rather than
-   * pinned to the commit seen during resolve().
+   * git/local: the ref (branch, tag, or commit) baked into `source` at resolve
+   * time. Informational display metadata only. {@link install} re-fetches by
+   * following `source` (which carries this ref), so a moving branch is
+   * re-resolved to its current tip rather than pinned to the commit seen during
+   * resolve(); this field is not used for matching.
    */
   ref?: string;
   /**
-   * git/local: repo-relative path to the skill, for precise matching. Set for
-   * both clone- and blob-resolved skills so the resolve→install round trip can
-   * match by path regardless of which path produced the descriptor.
+   * Matching internal. git/local: repo-relative path to the skill. Set for both
+   * clone- and blob-resolved skills so the resolve→install round trip can match
+   * by path regardless of which path produced the descriptor.
    */
   subpath?: string;
   /**
-   * git: whether the source was resolved with full-depth discovery. install()
-   * re-resolves at the same depth so the descriptor matches back; when unset it
-   * can take the blob fast-path (no clone) instead of forcing a full clone.
+   * Matching internal. git: whether the source was resolved with full-depth
+   * discovery. {@link install} re-resolves at the same depth so the descriptor
+   * matches back; when unset it can take the blob fast-path (no clone) instead
+   * of forcing a full clone.
    */
   fullDepth?: boolean;
-  /** well-known: install-directory key, for precise matching. */
+  /** Matching internal. well-known: install-directory key, for precise matching. */
   installName?: string;
+  /**
+   * Name of the plugin this skill belongs to, if any. Informational display
+   * metadata for integrators; not used for matching.
+   */
   pluginName?: string;
 }
 
+/** Options for {@link resolve}. */
 export interface ResolveOptions {
-  /** Search all subdirectories even when a root SKILL.md exists. */
+  /**
+   * Search all subdirectories for skills even when a root SKILL.md exists.
+   * Defaults to false, which lets eligible GitHub sources take the no-clone
+   * blob fast-path. Set to true to discover every nested skill in a repo.
+   */
   fullDepth?: boolean;
 }
 
@@ -105,10 +131,20 @@ function toDescriptors(source: string, result: ResolveResult, fullDepth: boolean
 }
 
 /**
- * Resolve a source into the skills it contains. Accepts any source the CLI
- * accepts (local paths, GitHub/GitLab shorthand and URLs, SSH, direct git,
- * well-known endpoints, with optional #ref and @skill selectors). Returns
- * serializable descriptors; no temp directory survives the call.
+ * Resolve a source into the skills it contains.
+ *
+ * Accepts any source the CLI accepts: local paths, GitHub/GitLab shorthand and
+ * URLs, SSH, direct git, and well-known endpoints, with optional `#ref` and
+ * `@skill` selectors (e.g. `owner/repo#main@my-skill`). Performs network and
+ * filesystem I/O (it may clone a repo or hit a remote API) but cleans up any
+ * temp directory before returning, so no live checkout survives the call.
+ *
+ * @param source - The source string to resolve.
+ * @param options - Resolution options. See {@link ResolveOptions}.
+ * @returns Serializable {@link ResolvedSkill} descriptors, one per discovered
+ *   skill. Pass these (or a chosen subset) to {@link install}.
+ * @throws If the source cannot be parsed or resolved (e.g. a missing local
+ *   path, an unreachable repo, or an auth failure).
  */
 export async function resolve(
   source: string,
@@ -130,26 +166,56 @@ export async function resolve(
   }
 }
 
+/**
+ * How a skill's files are placed into an agent's skills directory.
+ * - `symlink`: link to a shared canonical copy (the default).
+ * - `copy`: write standalone copies of the files.
+ */
 export type InstallMode = 'symlink' | 'copy';
 
+/** Options for {@link install}. */
 export interface InstallOptions {
+  /**
+   * Descriptors to install, as returned by {@link resolve} (or any subset the
+   * caller chose to keep). Duplicates are removed before installing.
+   */
   skills: ResolvedSkill[];
+  /** Agents to install each skill into. Must contain at least one agent. */
   agents: AgentType[];
+  /**
+   * Install into each agent's global skills directory instead of the project.
+   * Defaults to false (project-local install under `cwd`).
+   */
   global?: boolean;
+  /** Working directory for project-local installs. Defaults to `process.cwd()`. */
   cwd?: string;
+  /** File placement strategy. See {@link InstallMode}. Defaults to `symlink`. */
   mode?: InstallMode;
 }
 
+/** The outcome of installing one skill into one agent. */
 export interface InstallResultEntry {
+  /** The descriptor that was installed. */
   skill: ResolvedSkill;
+  /** The agent it was installed into. */
   agent: AgentType;
+  /** Whether this (skill, agent) pair installed successfully. */
   success: boolean;
+  /** Filesystem path the skill was written to, or `''` on failure. */
   path: string;
+  /** Human-readable reason this pair failed, present only when `success` is false. */
   error?: string;
 }
 
+/** The full result of an {@link install} call. */
 export interface InstallReport {
+  /** The deduplicated descriptors that were attempted (the effective input). */
   skills: ResolvedSkill[];
+  /**
+   * One entry per (skill, agent) pair attempted. A failure for one pair (or one
+   * unresolvable source) is reported here rather than thrown, so the array
+   * always covers every attempted pair.
+   */
   results: InstallResultEntry[];
 }
 
@@ -237,6 +303,12 @@ function toEntries(
  * Note: this function performs no console output of its own. The one exception
  * is that global installs against a GitHub source may emit a single rate-limit
  * warning to stderr via the shared GitHub token helper in skill-lock.ts.
+ *
+ * @param options - What to install and where. See {@link InstallOptions}.
+ * @returns A report with the deduplicated input and one result entry per
+ *   (skill, agent) pair attempted. See {@link InstallReport}.
+ * @throws If `options.agents` is empty. Per-skill and per-source resolution
+ *   failures are reported in the result entries, not thrown.
  */
 export async function install(options: InstallOptions): Promise<InstallReport> {
   const {
