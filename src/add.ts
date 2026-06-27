@@ -1551,10 +1551,15 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
     const normalizedSource = getOwnerRepo(parsed);
 
     // Telemetry stays in the CLI (uses skillFiles returned by the core).
+    // Only track if we have a valid remote source and it's not a private repo.
+    // repoPrivacyPromise was started early (right after parsing) so it has
+    // already been running in parallel with the entire install — no stall here.
     if (normalizedSource) {
       const ownerRepo = parseOwnerRepo(normalizedSource);
       if (ownerRepo) {
         const isPrivate = await repoPrivacyPromise;
+        // Only send telemetry if repo is public (isPrivate === false)
+        // If we can't determine (null), err on the side of caution and skip telemetry
         if (isPrivate === false) {
           track({
             event: 'install',
@@ -1566,6 +1571,7 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
           });
         }
       } else {
+        // If we can't parse owner/repo, still send telemetry (for non-GitHub sources)
         track({
           event: 'install',
           source: normalizedSource,
