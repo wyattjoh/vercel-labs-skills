@@ -17,7 +17,13 @@ const execFileAsync = promisify(execFile);
 /** A full 40-character git commit SHA. */
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
 
-/** Whether a ref string is a full commit SHA (not a branch or tag name). */
+/**
+ * Whether a ref string is a full commit SHA (not a branch or tag name).
+ *
+ * Only full SHAs are safe to route through the commit-pinning path: short SHAs
+ * can be ambiguous, while branch and tag names need normal `--branch` clone
+ * semantics so they resolve through the remote's ref namespace.
+ */
 export function isFullCommitSha(ref: string): boolean {
   return FULL_SHA_RE.test(ref);
 }
