@@ -1006,6 +1006,10 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
           case 'blob-fallback':
             spinner.stop(pc.dim('Falling back to clone...'));
             break;
+          default: {
+            const exhaustive: never = event;
+            throw new Error(`Unhandled resolve progress event: ${JSON.stringify(exhaustive)}`);
+          }
         }
       },
     });
