@@ -9,6 +9,7 @@ import {
   type SkillKind,
 } from './install-core.ts';
 import { wellKnownProvider, type WellKnownSkill } from './providers/wellknown.ts';
+import { getGitHubToken } from './skill-lock.ts';
 import type { AgentType, Skill } from './types.ts';
 
 export type { AgentType, Skill } from './types.ts';
@@ -24,7 +25,12 @@ export interface ResolvedSkill {
   description: string;
   /** The source string this skill was resolved from. */
   source: string;
-  /** git/local: captured git ref, for precise re-fetch. */
+  /**
+   * git/local: the ref baked into `source` at resolve time, recorded for
+   * reference. install() re-fetches by following `source` (which carries this
+   * ref), so a moving branch is re-resolved to its current tip rather than
+   * pinned to the commit seen during resolve().
+   */
   ref?: string;
   /** git/local: repo-relative path to the skill, for precise matching. */
   subpath?: string;
@@ -80,7 +86,14 @@ export async function resolve(
   source: string,
   options: ResolveOptions = {}
 ): Promise<ResolvedSkill[]> {
-  const result = await resolveSkills(source, { fullDepth: options.fullDepth });
+  // Opt into the GitHub blob fast-path so eligible sources resolve without a
+  // clone. The descriptors it yields match identically downstream (install()
+  // matches by subpath/name, both of which blob results carry).
+  const result = await resolveSkills(source, {
+    fullDepth: options.fullDepth,
+    tryBlob: true,
+    getToken: getGitHubToken,
+  });
   try {
     return toDescriptors(source, result);
   } finally {
@@ -181,8 +194,13 @@ function toEntries(
 /**
  * Install skills that were produced by resolve(). Groups by source, re-fetches
  * each source once, matches each descriptor back to its skill, installs to the
- * given agents, and records lock entries. Pure: no prompts, no process exit, no
- * telemetry. Per-(skill, agent) failures are reported in results.
+ * given agents, and records lock entries.
+ *
+ * No interactive prompts, no process.exit, no analytics/telemetry. It does
+ * perform network and filesystem I/O: it clones/fetches each source and writes
+ * skill files plus lock entries. A per-(skill, agent) failure is reported in
+ * results; a source that cannot be resolved at all (network, auth, deleted
+ * repo) fails every one of its descriptors in results rather than throwing.
  *
  * Note: this function performs no console output of its own. The one exception
  * is that global installs against a GitHub source may emit a single rate-limit
@@ -214,8 +232,30 @@ export async function install(options: InstallOptions): Promise<InstallReport> {
     // Re-resolve with fullDepth: true so that descriptors produced by a
     // resolve() call with fullDepth can be matched back. Broadening here is safe
     // because each descriptor is matched narrowly by subpath/installName, not
-    // by position or list order.
-    const result: ResolveResult = await resolveSkills(source, { fullDepth: true });
+    // by position or list order. fullDepth also forces a clone (the blob
+    // fast-path is skipped for full-depth), which is what we want here: every
+    // descriptor needs an on-disk skill to match and install against.
+    let result: ResolveResult;
+    try {
+      result = await resolveSkills(source, { fullDepth: true });
+    } catch (err) {
+      // A source that cannot be resolved fails every descriptor for that source
+      // rather than aborting the whole install. Keeps the per-entry error model
+      // consistent and lets other sources still install.
+      const message = err instanceof Error ? err.message : String(err);
+      for (const d of descriptors) {
+        for (const agent of agents) {
+          results.push({
+            skill: d,
+            agent,
+            success: false,
+            path: '',
+            error: `Failed to resolve source "${source}": ${message}`,
+          });
+        }
+      }
+      continue;
+    }
     try {
       if (result.kind === 'well-known') {
         // Two descriptors from the same source sharing the same installName would

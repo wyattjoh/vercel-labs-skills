@@ -132,6 +132,32 @@ describe('install', () => {
     );
     expect(report.results.some((r) => r.agent === 'universal')).toBe(false);
   });
+
+  it('reports failed entries (without throwing) when a source cannot be resolved, while other sources still install', async () => {
+    writeSkill(join(srcDir, 'skills', 'alpha'), 'alpha', 'First skill');
+    const good = await resolve(srcDir);
+
+    // A descriptor pointing at a source that resolveSkills() will reject.
+    const missingSource = join(srcDir, 'does-not-exist');
+    const bad = good.map((d) => ({ ...d, source: missingSource }));
+
+    const report = await install({
+      skills: [...good, ...bad],
+      agents: ['claude-code'],
+      cwd: destDir,
+      mode: 'copy',
+    });
+
+    const goodEntries = report.results.filter((r) => r.skill.source === srcDir);
+    const badEntries = report.results.filter((r) => r.skill.source === missingSource);
+
+    expect(goodEntries.length).toBeGreaterThan(0);
+    expect(goodEntries.every((r) => r.success)).toBe(true);
+    expect(badEntries.length).toBeGreaterThan(0);
+    expect(
+      badEntries.every((r) => !r.success && r.error?.includes('Failed to resolve source'))
+    ).toBe(true);
+  });
 });
 
 describe('well-known install path', () => {
