@@ -14,6 +14,14 @@ const CLONE_TIMEOUT_MS = (() => {
 })();
 const execFileAsync = promisify(execFile);
 
+/** A full 40-character git commit SHA. */
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+
+/** Whether a ref string is a full commit SHA (not a branch or tag name). */
+export function isFullCommitSha(ref: string): boolean {
+  return FULL_SHA_RE.test(ref);
+}
+
 interface GitHubRepoInfo {
   owner: string;
   repo: string;
@@ -98,8 +106,8 @@ function isAuthFailure(message: string): boolean {
   );
 }
 
-function createGitClient(extraEnv?: NodeJS.ProcessEnv) {
-  return simpleGit({
+function createGitClient(extraEnv?: NodeJS.ProcessEnv, baseDir?: string) {
+  const options = {
     timeout: { block: CLONE_TIMEOUT_MS },
     // When git-lfs is NOT installed, GIT_LFS_SKIP_SMUDGE has no effect —
     // git sees `filter=lfs` in .gitattributes, tries to run
@@ -120,7 +128,9 @@ function createGitClient(extraEnv?: NodeJS.ProcessEnv) {
       'filter.lfs.clean=',
       'filter.lfs.process=',
     ],
-  }).env({
+  };
+  const git = baseDir ? simpleGit(baseDir, options) : simpleGit(options);
+  return git.env({
     // env must be applied via .env(); simple-git ignores an `env` key passed to
     // the factory options, so the constructor form silently dropped these.
     ...process.env,
@@ -189,7 +199,66 @@ function buildGitHubAuthError(url: string, repo: GitHubRepoInfo | null, message:
   );
 }
 
+/**
+ * Shallow-fetch and check out a single commit by its full SHA into `dir`.
+ * `git clone --branch` only accepts branch and tag names, so pinning to a bare
+ * commit needs init + `fetch --depth 1 origin <sha>` + checkout instead. Relies
+ * on the server allowing a fetch of a reachable commit (GitHub does); hosts that
+ * reject it surface as a clone failure the caller can fall back from.
+ */
+async function fetchCommit(url: string, dir: string, sha: string, extraEnv?: NodeJS.ProcessEnv) {
+  const git = createGitClient(extraEnv, dir);
+  await git.init();
+  await git.addRemote('origin', url);
+  await git.fetch(['--depth', '1', 'origin', sha]);
+  await git.checkout(['--force', 'FETCH_HEAD']);
+}
+
+/** Clone a repo pinned to an exact commit SHA. See {@link fetchCommit}. */
+async function cloneAtCommit(url: string, sha: string): Promise<string> {
+  const tempDir = await mkdtemp(join(tmpdir(), 'skills-'));
+  const repo = parseGitHubRepoUrl(url);
+
+  try {
+    await fetchCommit(url, tempDir, sha);
+    return tempDir;
+  } catch (error) {
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    const isTimeout = errorMessage.includes('block timeout') || errorMessage.includes('timed out');
+    const isAuthError = isAuthFailure(errorMessage);
+
+    if (isAuthError && repo && isGitHubHttpsCloneUrl(url)) {
+      try {
+        await resetTempDir(tempDir);
+        await fetchCommit(repo.sshUrl, tempDir, sha, {
+          GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? 'ssh -o BatchMode=yes',
+        });
+        return tempDir;
+      } catch {
+        // Fall through to the targeted error below.
+      }
+    }
+
+    await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+
+    if (isAuthError) {
+      throw new GitCloneError(buildGitHubAuthError(url, repo, errorMessage), url, false, true);
+    }
+    throw new GitCloneError(
+      `Failed to clone ${url} at commit ${sha}: ${errorMessage}`,
+      url,
+      isTimeout,
+      false
+    );
+  }
+}
+
 export async function cloneRepo(url: string, ref?: string): Promise<string> {
+  // A full commit SHA can't be checked out with `--branch`; pin it via fetch.
+  if (ref && isFullCommitSha(ref)) {
+    return cloneAtCommit(url, ref);
+  }
+
   const tempDir = await mkdtemp(join(tmpdir(), 'skills-'));
   const cloneOptions = ref ? ['--depth', '1', '--branch', ref] : ['--depth', '1'];
   const repo = parseGitHubRepoUrl(url);
@@ -246,6 +315,20 @@ export async function cloneRepo(url: string, ref?: string): Promise<string> {
     }
 
     throw new GitCloneError(`Failed to clone ${url}: ${errorMessage}`, url, false, false);
+  }
+}
+
+/**
+ * Read the checked-out commit SHA of a cloned repo, or null if it can't be
+ * determined. Used to pin a resolved source to the exact commit so a later
+ * install re-fetches that commit rather than a moving branch's current tip.
+ */
+export async function getHeadSha(dir: string): Promise<string | null> {
+  try {
+    const sha = (await createGitClient(undefined, dir).revparse(['HEAD'])).trim();
+    return isFullCommitSha(sha) ? sha : null;
+  } catch {
+    return null;
   }
 }
 

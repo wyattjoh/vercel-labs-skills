@@ -4,7 +4,7 @@ import { join, dirname, sep } from 'path';
 import type { AgentType, ParsedSource, Skill } from './types.ts';
 import { agents } from './agents.ts';
 import { parseSource, getOwnerRepo } from './source-parser.ts';
-import { cloneRepo, cleanupTempDir } from './git.ts';
+import { cloneRepo, cleanupTempDir, getHeadSha, isFullCommitSha } from './git.ts';
 import { discoverSkills, filterSkills, getSkillDisplayName } from './skills.ts';
 import { wellKnownProvider, type WellKnownSkill } from './providers/wellknown.ts';
 import {
@@ -73,6 +73,13 @@ export type ResolveResult =
       skills: Skill[];
       /** Set when the GitHub blob fast-path resolved the skills. */
       blobResult?: BlobInstallResult | null;
+      /**
+       * The exact commit SHA the clone checked out, when resolvable. Lets callers
+       * pin a later install to this commit instead of re-resolving a moving
+       * branch. Undefined for local paths and blob-resolved skills (the blob
+       * download API is keyed by skill slug, not commit, so it can't be pinned).
+       */
+      resolvedRef?: string;
       cleanup: () => Promise<void>;
     }
   | {
@@ -98,6 +105,12 @@ export interface ResolveSkillsOptions {
    * an `@skill` selector; the CLI widens this when `--skill` is passed.
    */
   includeInternal?: boolean;
+  /**
+   * Ref (branch, tag, or commit SHA) to resolve, overriding any ref parsed from
+   * the source. {@link install} passes a captured commit SHA here to pin a
+   * re-resolve to the exact commit seen during {@link resolve}.
+   */
+  ref?: string;
   /** CLI opt-in: try the GitHub blob fast-path before cloning. */
   tryBlob?: boolean;
   /** GitHub token provider for blob/tree API calls. */
@@ -142,6 +155,9 @@ export async function resolveSkills(
   options: ResolveSkillsOptions = {}
 ): Promise<ResolveResult> {
   const parsed = parseSource(source);
+  // An explicit ref override (e.g. a pinned commit SHA) supersedes the ref baked
+  // into the source string.
+  const ref = options.ref ?? parsed.ref;
   // A `@skill` selector narrows discovery; callers can widen via includeInternal.
   const includeInternal = options.includeInternal ?? !!parsed.skillFilter;
   const onProgress = options.onProgress ?? (() => {});
@@ -174,15 +190,18 @@ export async function resolveSkills(
     };
   }
 
-  // GitHub blob fast-path (opt-in): resolve skills without cloning.
-  if (options.tryBlob && parsed.type === 'github' && !options.fullDepth) {
+  // GitHub blob fast-path (opt-in): resolve skills without cloning. Skipped when
+  // pinning to a commit SHA: the skills.sh download API is keyed by skill slug,
+  // not commit, so it can't honor a pin — only a clone can.
+  const pinnedToCommit = !!ref && isFullCommitSha(ref);
+  if (options.tryBlob && parsed.type === 'github' && !options.fullDepth && !pinnedToCommit) {
     const ownerRepo = getOwnerRepo(parsed);
     if (ownerRepo && isBlobEligible(ownerRepo)) {
       onProgress({ type: 'blob-fetching' });
       const blobResult = await tryBlobInstall(ownerRepo, {
         subpath: parsed.subpath,
         skillFilter: parsed.skillFilter,
-        ref: parsed.ref,
+        ref,
         getToken: options.getToken,
         includeInternal,
       });
@@ -197,7 +216,7 @@ export async function resolveSkills(
 
   // git / github / gitlab: clone to a temp dir.
   onProgress({ type: 'cloning' });
-  const tempDir = await cloneRepo(parsed.url, parsed.ref);
+  const tempDir = await cloneRepo(parsed.url, ref);
   onProgress({ type: 'cloned' });
   try {
     onProgress({ type: 'discovering' });
@@ -205,12 +224,15 @@ export async function resolveSkills(
       includeInternal,
       fullDepth: options.fullDepth,
     });
+    // Capture the exact commit so callers can pin a later install to it.
+    const resolvedRef = (await getHeadSha(tempDir)) ?? undefined;
     return {
       kind: 'git',
       parsed,
       base: tempDir,
       skills: narrow(skills),
       blobResult: null,
+      resolvedRef,
       cleanup: () => cleanupTempDir(tempDir),
     };
   } catch (err) {

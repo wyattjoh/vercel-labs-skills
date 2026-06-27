@@ -6,8 +6,10 @@ import {
   buildInstallTargets,
   type ResolveResult,
   type CoreInstallResult,
+  type InstallTarget,
   type SkillKind,
 } from './install-core.ts';
+import { isFullCommitSha } from './git.ts';
 import { wellKnownProvider, type WellKnownSkill } from './providers/wellknown.ts';
 import { getSkillDisplayName } from './skills.ts';
 import { getGitHubToken } from './skill-lock.ts';
@@ -43,11 +45,13 @@ export interface ResolvedSkill {
   /** The source string this skill was resolved from. */
   source: string;
   /**
-   * git/local: the ref (branch, tag, or commit) baked into `source` at resolve
-   * time. Informational display metadata only. {@link install} re-fetches by
-   * following `source` (which carries this ref), so a moving branch is
-   * re-resolved to its current tip rather than pinned to the commit seen during
-   * resolve(); this field is not used for matching.
+   * git: the ref the skill was resolved at. For a cloned source this is the
+   * exact commit SHA the clone checked out, and {@link install} re-fetches that
+   * commit so the install is pinned to what resolve() saw rather than a moving
+   * branch's current tip. For blob-resolved sources (the GitHub fast-path for
+   * allow-listed repos) this is the branch/tag from `source`, since the blob
+   * download API is keyed by skill slug, not commit, and cannot be pinned; those
+   * re-resolve to the branch's current tip. Not used for matching.
    */
   ref?: string;
   /**
@@ -121,7 +125,10 @@ function toDescriptors(source: string, result: ResolveResult, fullDepth: boolean
       description: s.description,
       source,
     };
-    if (result.parsed.ref) descriptor.ref = result.parsed.ref;
+    // Prefer the exact commit the clone checked out (pins a later install);
+    // fall back to the source's own ref for blob-resolved skills.
+    const ref = result.resolvedRef ?? result.parsed.ref;
+    if (ref) descriptor.ref = ref;
     const subpath = candidateSubpath(result.base, s);
     if (subpath) descriptor.subpath = subpath;
     if (fullDepth) descriptor.fullDepth = true;
@@ -191,19 +198,33 @@ export interface InstallOptions {
   cwd?: string;
   /** File placement strategy. See {@link InstallMode}. Defaults to `symlink`. */
   mode?: InstallMode;
+  /**
+   * Eve subagents to install into, applied only when `agents` includes `'eve'`.
+   * Each entry is a subagent name targeting `agent/subagents/<name>/skills`; the
+   * literal `'root'` targets Eve's root `agent/skills`. Defaults to `['root']`
+   * (root only). Ignored for non-Eve agents and for well-known sources, which
+   * have no subagent layout.
+   */
+  eveSubagents?: string[];
 }
 
-/** The outcome of installing one skill into one agent. */
+/** The outcome of installing one skill into one agent (or Eve subagent). */
 export interface InstallResultEntry {
   /** The descriptor that was installed. */
   skill: ResolvedSkill;
   /** The agent it was installed into. */
   agent: AgentType;
-  /** Whether this (skill, agent) pair installed successfully. */
+  /**
+   * The Eve subagent this entry targeted, when `agent` is `'eve'` and a named
+   * subagent (not root) was requested. Distinguishes entries that share an agent
+   * but differ by subagent. Omitted for root installs and non-Eve agents.
+   */
+  subagent?: string;
+  /** Whether this (skill, agent, subagent) target installed successfully. */
   success: boolean;
   /** Filesystem path the skill was written to, or `''` on failure. */
   path: string;
-  /** Human-readable reason this pair failed, present only when `success` is false. */
+  /** Human-readable reason this target failed, present only when `success` is false. */
   error?: string;
 }
 
@@ -212,9 +233,9 @@ export interface InstallReport {
   /** The deduplicated descriptors that were attempted (the effective input). */
   skills: ResolvedSkill[];
   /**
-   * One entry per (skill, agent) pair attempted. A failure for one pair (or one
-   * unresolvable source) is reported here rather than thrown, so the array
-   * always covers every attempted pair.
+   * One entry per (skill, agent, Eve subagent) target attempted. A failure for
+   * one target (or one unresolvable source) is reported here rather than thrown,
+   * so the array always covers every attempted target.
    */
   results: InstallResultEntry[];
 }
@@ -260,19 +281,20 @@ function matchWellKnownSkill(
 /**
  * Map a descriptor and the core results for its skill to public result entries.
  * When the skill could not be matched (matchedName is undefined), fans out one
- * failed entry per requested agent so the report always has one entry per
- * (skill, agent) pair attempted (matching the InstallReport contract).
+ * failed entry per install target so the report always has one entry per
+ * (skill, target) attempted (matching the InstallReport contract).
  */
 function toEntries(
   descriptor: ResolvedSkill,
   matchedName: string | undefined,
   coreResults: CoreInstallResult[],
-  agents: AgentType[]
+  targets: InstallTarget[]
 ): InstallResultEntry[] {
   if (matchedName === undefined) {
-    return agents.map((agent) => ({
+    return targets.map((target) => ({
       skill: descriptor,
-      agent,
+      agent: target.agent,
+      ...(target.subagent ? { subagent: target.subagent } : {}),
       success: false,
       path: '',
       error: `Skill "${descriptor.name}" was not found in source "${descriptor.source}" at install time.`,
@@ -283,6 +305,7 @@ function toEntries(
     .map((r) => ({
       skill: descriptor,
       agent: r.agentType,
+      ...(r.subagent ? { subagent: r.subagent } : {}),
       success: r.success,
       path: r.path,
       ...(r.error ? { error: r.error } : {}),
@@ -294,11 +317,15 @@ function toEntries(
  * each source once, matches each descriptor back to its skill, installs to the
  * given agents, and records lock entries.
  *
+ * Clone-resolved descriptors carry the exact commit captured at resolve, so the
+ * re-fetch is pinned to that commit rather than a moving branch's tip (blob
+ * fast-path sources stay branch-resolved; see {@link ResolvedSkill.ref}).
+ *
  * No interactive prompts, no process.exit, no analytics/telemetry. It does
  * perform network and filesystem I/O: it clones/fetches each source and writes
- * skill files plus lock entries. A per-(skill, agent) failure is reported in
- * results; a source that cannot be resolved at all (network, auth, deleted
- * repo) fails every one of its descriptors in results rather than throwing.
+ * skill files plus lock entries. A per-target failure is reported in results; a
+ * source that cannot be resolved at all (network, auth, deleted repo) fails
+ * every one of its descriptors in results rather than throwing.
  *
  * Note: this function performs no console output of its own. The one exception
  * is that global installs against a GitHub source may emit a single rate-limit
@@ -306,7 +333,7 @@ function toEntries(
  *
  * @param options - What to install and where. See {@link InstallOptions}.
  * @returns A report with the deduplicated input and one result entry per
- *   (skill, agent) pair attempted. See {@link InstallReport}.
+ *   (skill, agent, Eve subagent) target attempted. See {@link InstallReport}.
  * @throws If `options.agents` is empty. Per-skill and per-source resolution
  *   failures are reported in the result entries, not thrown.
  */
@@ -316,11 +343,23 @@ export async function install(options: InstallOptions): Promise<InstallReport> {
     global: installGlobally = false,
     cwd = process.cwd(),
     mode = 'symlink',
+    eveSubagents,
   } = options;
   const skills = dedupeDescriptors(options.skills);
   if (agents.length === 0) {
     throw new Error('install requires at least one agent.');
   }
+
+  // Expand the requested Eve subagents into install targets. 'root' (or an empty
+  // list) maps to Eve's root skills dir; named entries fan out per subagent.
+  // buildInstallTargets only applies these when 'eve' is among the agents.
+  const eveSubagentTargets: Array<string | undefined> =
+    eveSubagents && eveSubagents.length > 0
+      ? eveSubagents.map((s) => (s === 'root' ? undefined : s))
+      : [undefined];
+  const gitTargets = buildInstallTargets(agents, eveSubagentTargets);
+  // Well-known sources have no subagent layout, so they install per agent only.
+  const wellKnownTargets: InstallTarget[] = agents.map((agent) => ({ agent }));
 
   // Group descriptors by source string.
   const groups = new Map<string, ResolvedSkill[]>();
@@ -340,30 +379,55 @@ export async function install(options: InstallOptions): Promise<InstallReport> {
     // eligible GitHub sources install without a clone — blob-resolved skills
     // carry their files in memory and match by the subpath recorded at resolve.
     const groupFullDepth = descriptors.some((d) => d.fullDepth);
+    // A clone-resolved descriptor carries the exact commit SHA captured at
+    // resolve. Pin the re-resolve to it so a moving branch can't drift between
+    // resolve and install. (Blob-resolved descriptors carry a branch/tag, not a
+    // SHA, so they stay on the fast path.)
+    const pinnedRef = descriptors.map((d) => d.ref).find((r) => r && isFullCommitSha(r));
     let result: ResolveResult;
     try {
       result = await resolveSkills(source, {
         fullDepth: groupFullDepth,
-        tryBlob: true,
+        ref: pinnedRef,
+        // A pinned commit must clone: the blob download API can't honor a SHA.
+        tryBlob: !pinnedRef,
         getToken: getGitHubToken,
       });
     } catch (err) {
-      // A source that cannot be resolved fails every descriptor for that source
-      // rather than aborting the whole install. Keeps the per-entry error model
-      // consistent and lets other sources still install.
-      const message = err instanceof Error ? err.message : String(err);
-      for (const d of descriptors) {
-        for (const agent of agents) {
-          results.push({
-            skill: d,
-            agent,
-            success: false,
-            path: '',
-            error: `Failed to resolve source "${source}": ${message}`,
+      // Pinning to an exact commit can fail on hosts that reject a SHA fetch.
+      // Degrade gracefully to the source's own ref before giving up.
+      let recovered: ResolveResult | undefined;
+      if (pinnedRef) {
+        try {
+          recovered = await resolveSkills(source, {
+            fullDepth: groupFullDepth,
+            tryBlob: true,
+            getToken: getGitHubToken,
           });
+        } catch {
+          // Fall through to the failure fan-out below with the original error.
         }
       }
-      continue;
+      if (!recovered) {
+        // A source that cannot be resolved fails every target for that source
+        // rather than aborting the whole install. Keeps the per-entry error
+        // model consistent and lets other sources still install.
+        const message = err instanceof Error ? err.message : String(err);
+        for (const d of descriptors) {
+          for (const target of gitTargets) {
+            results.push({
+              skill: d,
+              agent: target.agent,
+              ...(target.subagent ? { subagent: target.subagent } : {}),
+              success: false,
+              path: '',
+              error: `Failed to resolve source "${source}": ${message}`,
+            });
+          }
+        }
+        continue;
+      }
+      result = recovered;
     }
     try {
       if (result.kind === 'well-known') {
@@ -375,7 +439,7 @@ export async function install(options: InstallOptions): Promise<InstallReport> {
         for (const d of descriptors) {
           const match = matchWellKnownSkill(d, result.skills);
           if (!match) {
-            results.push(...toEntries(d, undefined, [], agents));
+            results.push(...toEntries(d, undefined, [], wellKnownTargets));
             continue;
           }
           selectedByKey.set(match.installName, match);
@@ -394,7 +458,7 @@ export async function install(options: InstallOptions): Promise<InstallReport> {
             mode,
           });
           for (const { descriptor, key } of matched) {
-            results.push(...toEntries(descriptor, key, coreResults, agents));
+            results.push(...toEntries(descriptor, key, coreResults, wellKnownTargets));
           }
         }
       } else {
@@ -407,7 +471,7 @@ export async function install(options: InstallOptions): Promise<InstallReport> {
         for (const d of descriptors) {
           const match = matchGitSkill(d, result.base, result.skills);
           if (!match) {
-            results.push(...toEntries(d, undefined, [], agents));
+            results.push(...toEntries(d, undefined, [], gitTargets));
             continue;
           }
           const key = getSkillDisplayName(match);
@@ -419,14 +483,15 @@ export async function install(options: InstallOptions): Promise<InstallReport> {
             parsed: result.parsed,
             skills: [...selectedByKey.values()],
             base: result.base,
-            targets: buildInstallTargets(agents, [undefined]),
+            targets: gitTargets,
+            eveSubagentTargets,
             global: installGlobally,
             cwd,
             mode,
             blobResult: result.blobResult ?? null,
           });
           for (const { descriptor, key } of matched) {
-            results.push(...toEntries(descriptor, key, coreResults, agents));
+            results.push(...toEntries(descriptor, key, coreResults, gitTargets));
           }
         }
       }
