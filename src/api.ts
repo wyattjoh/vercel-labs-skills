@@ -6,13 +6,13 @@ import {
   buildInstallTargets,
   type ResolveResult,
   type CoreInstallResult,
+  type SkillKind,
 } from './install-core.ts';
 import { wellKnownProvider, type WellKnownSkill } from './providers/wellknown.ts';
 import type { AgentType, Skill } from './types.ts';
 
 export type { AgentType, Skill } from './types.ts';
-
-export type SkillKind = 'git' | 'local' | 'well-known';
+export type { SkillKind } from './install-core.ts';
 
 /**
  * A serializable descriptor for a skill discovered by resolve(). It carries its
@@ -63,7 +63,7 @@ function toDescriptors(source: string, result: ResolveResult): ResolvedSkill[] {
       source,
     };
     if (result.parsed.ref) descriptor.ref = result.parsed.ref;
-    const subpath = skillSubpath(result.base, s);
+    const subpath = result.base ? skillSubpath(result.base, s) : undefined;
     if (subpath) descriptor.subpath = subpath;
     if (s.pluginName) descriptor.pluginName = s.pluginName;
     return descriptor;
@@ -125,10 +125,10 @@ function dedupeDescriptors(skills: ResolvedSkill[]): ResolvedSkill[] {
 
 function matchGitSkill(
   descriptor: ResolvedSkill,
-  base: string,
+  base: string | undefined,
   skills: Skill[]
 ): Skill | undefined {
-  if (descriptor.subpath) {
+  if (base && descriptor.subpath) {
     const bySubpath = skills.find((s) => skillSubpath(base, s) === descriptor.subpath);
     if (bySubpath) return bySubpath;
   }

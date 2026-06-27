@@ -18,6 +18,8 @@ import { addSkillToLocalLock, computeSkillFolderHash } from './local-lock.ts';
 import {
   fetchRepoTree,
   getSkillFolderHashFromTree,
+  tryBlobInstall,
+  isBlobEligible,
   type BlobInstallResult,
   type BlobSkill,
 } from './blob.ts';
@@ -65,8 +67,12 @@ export type ResolveResult =
   | {
       kind: 'git' | 'local';
       parsed: ParsedSource;
-      base: string;
+      /** Directory the skills were discovered in. Undefined for blob results,
+       *  which carry no on-disk checkout. */
+      base?: string;
       skills: Skill[];
+      /** Set when the GitHub blob fast-path resolved the skills. */
+      blobResult?: BlobInstallResult | null;
       cleanup: () => Promise<void>;
     }
   | {
@@ -76,8 +82,28 @@ export type ResolveResult =
       cleanup: () => Promise<void>;
     };
 
+/** Progress events emitted by resolveSkills so callers (the CLI) can drive a spinner. */
+export type ResolveProgressEvent =
+  | { type: 'discovering' }
+  | { type: 'cloning' }
+  | { type: 'cloned' }
+  | { type: 'blob-fetching' }
+  | { type: 'blob-hit'; count: number }
+  | { type: 'blob-fallback' };
+
 export interface ResolveSkillsOptions {
   fullDepth?: boolean;
+  /**
+   * Whether to discover internal skills. Defaults to whether the source carries
+   * an `@skill` selector; the CLI widens this when `--skill` is passed.
+   */
+  includeInternal?: boolean;
+  /** CLI opt-in: try the GitHub blob fast-path before cloning. */
+  tryBlob?: boolean;
+  /** GitHub token provider for blob/tree API calls. */
+  getToken?: () => string | null;
+  /** Progress hook for a CLI spinner; unused by the programmatic API. */
+  onProgress?: (event: ResolveProgressEvent) => void;
 }
 
 const noopCleanup = async (): Promise<void> => {};
@@ -116,8 +142,11 @@ export async function resolveSkills(
   options: ResolveSkillsOptions = {}
 ): Promise<ResolveResult> {
   const parsed = parseSource(source);
-  // A `@skill` selector in the source narrows discovery, matching CLI semantics.
-  const includeInternal = !!parsed.skillFilter;
+  // A `@skill` selector narrows discovery; callers can widen via includeInternal.
+  const includeInternal = options.includeInternal ?? !!parsed.skillFilter;
+  const onProgress = options.onProgress ?? (() => {});
+  const narrow = (skills: Skill[]): Skill[] =>
+    parsed.skillFilter ? filterSkills(skills, [parsed.skillFilter]) : skills;
 
   if (parsed.type === 'well-known') {
     const skills = await wellKnownProvider.fetchAllSkills(parsed.url);
@@ -131,33 +160,57 @@ export async function resolveSkills(
     if (!existsSync(parsed.localPath!)) {
       throw new Error(`Local path does not exist: ${parsed.localPath}`);
     }
+    onProgress({ type: 'discovering' });
     const skills = await discoverSkills(parsed.localPath!, parsed.subpath, {
       includeInternal,
       fullDepth: options.fullDepth,
     });
-    const filtered = parsed.skillFilter ? filterSkills(skills, [parsed.skillFilter]) : skills;
     return {
       kind: 'local',
       parsed,
       base: parsed.localPath!,
-      skills: filtered,
+      skills: narrow(skills),
       cleanup: noopCleanup,
     };
   }
 
+  // GitHub blob fast-path (opt-in): resolve skills without cloning.
+  if (options.tryBlob && parsed.type === 'github' && !options.fullDepth) {
+    const ownerRepo = getOwnerRepo(parsed);
+    if (ownerRepo && isBlobEligible(ownerRepo)) {
+      onProgress({ type: 'blob-fetching' });
+      const blobResult = await tryBlobInstall(ownerRepo, {
+        subpath: parsed.subpath,
+        skillFilter: parsed.skillFilter,
+        ref: parsed.ref,
+        getToken: options.getToken,
+        includeInternal,
+      });
+      if (blobResult) {
+        const filtered = narrow(blobResult.skills);
+        onProgress({ type: 'blob-hit', count: filtered.length });
+        return { kind: 'git', parsed, skills: filtered, blobResult, cleanup: noopCleanup };
+      }
+      onProgress({ type: 'blob-fallback' });
+    }
+  }
+
   // git / github / gitlab: clone to a temp dir.
+  onProgress({ type: 'cloning' });
   const tempDir = await cloneRepo(parsed.url, parsed.ref);
+  onProgress({ type: 'cloned' });
   try {
+    onProgress({ type: 'discovering' });
     const skills = await discoverSkills(tempDir, parsed.subpath, {
       includeInternal,
       fullDepth: options.fullDepth,
     });
-    const filtered = parsed.skillFilter ? filterSkills(skills, [parsed.skillFilter]) : skills;
     return {
       kind: 'git',
       parsed,
       base: tempDir,
-      skills: filtered,
+      skills: narrow(skills),
+      blobResult: null,
       cleanup: () => cleanupTempDir(tempDir),
     };
   } catch (err) {

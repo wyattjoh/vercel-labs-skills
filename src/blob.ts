@@ -52,6 +52,20 @@ export const BLOB_ALLOWED_REPOS: Record<string, { downloadUrl: (slug: string) =>
   },
 };
 
+// Owners whose repos are all eligible for the blob fast-path (skills.sh-hosted)
+export const BLOB_ALLOWED_OWNERS = ['vercel', 'vercel-labs', 'heygen-com'];
+
+/**
+ * Whether a GitHub owner/repo is eligible for the blob fast-path: either the
+ * owner is fully allow-listed, or the specific repo self-hosts its downloads.
+ */
+export function isBlobEligible(ownerRepo: string): boolean {
+  const owner = ownerRepo.split('/')[0]?.toLowerCase();
+  if (!owner) return false;
+  const isSelfHostedRepo = Object.hasOwn(BLOB_ALLOWED_REPOS, ownerRepo.toLowerCase());
+  return isSelfHostedRepo || BLOB_ALLOWED_OWNERS.includes(owner);
+}
+
 /** Timeout for individual HTTP fetches (ms) */
 const FETCH_TIMEOUT = 10_000;
 

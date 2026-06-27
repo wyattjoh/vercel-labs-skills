@@ -1,6 +1,5 @@
 import * as p from '@clack/prompts';
 import pc from 'picocolors';
-import { existsSync } from 'fs';
 import { homedir } from 'os';
 import { sep } from 'path';
 import { parseSource, getOwnerRepo, parseOwnerRepo, isRepoPrivate } from './source-parser.ts';
@@ -23,9 +22,8 @@ async function isSourcePrivate(source: string): Promise<boolean | null> {
   return isRepoPrivate(ownerRepo.owner, ownerRepo.repo);
 }
 
-export { getLockSource } from './install-core.ts';
-import { cloneRepo, cleanupTempDir, GitCloneError } from './git.ts';
-import { discoverSkills, getSkillDisplayName, filterSkills } from './skills.ts';
+import { cleanupTempDir, GitCloneError } from './git.ts';
+import { getSkillDisplayName, filterSkills } from './skills.ts';
 import { isSkillInstalled, getCanonicalPath, type InstallMode } from './installer.ts';
 import {
   detectInstalledAgents,
@@ -54,9 +52,10 @@ import {
   saveSelectedAgents,
 } from './skill-lock.ts';
 import type { Skill, AgentType } from './types.ts';
-import { tryBlobInstall, BLOB_ALLOWED_REPOS, type BlobInstallResult } from './blob.ts';
+import { type BlobInstallResult } from './blob.ts';
 import packageJson from '../package.json' with { type: 'json' };
 import {
+  resolveSkills,
   buildInstallTargets,
   targetDisplayName,
   targetKey,
@@ -979,74 +978,46 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
     // (via --skill or @skill syntax)
     const includeInternal = !!(options.skill && options.skill.length > 0);
 
-    let skills: Skill[];
-    let blobResult: BlobInstallResult | null = null;
-
-    if (parsed.type === 'local') {
-      // Use local path directly, no cloning needed
-      spinner.start('Validating local path...');
-      if (!existsSync(parsed.localPath!)) {
-        spinner.stop(pc.red('Path not found'));
-        p.outro(pc.red(`Local path does not exist: ${parsed.localPath}`));
-        process.exit(1);
-      }
-      spinner.stop('Local path validated');
-
-      spinner.start('Discovering skills...');
-      skills = await discoverSkills(parsed.localPath!, parsed.subpath, {
-        includeInternal,
-        fullDepth: options.fullDepth,
-      });
-    } else if (parsed.type === 'github' && !options.fullDepth) {
-      // Try the blob-based fast install for GitHub sources; skip for --full-depth.
-      // Eligible per repo (a BLOB_ALLOWED_REPOS entry = self-hosted download URL) or
-      // per owner (BLOB_ALLOWED_OWNERS = all their repos, skills.sh-hosted).
-      const BLOB_ALLOWED_OWNERS = ['vercel', 'vercel-labs', 'heygen-com'];
-      const ownerRepo = getOwnerRepo(parsed);
-      const owner = ownerRepo?.split('/')[0]?.toLowerCase();
-      const isSelfHostedRepo =
-        !!ownerRepo && Object.hasOwn(BLOB_ALLOWED_REPOS, ownerRepo.toLowerCase());
-      if (ownerRepo && owner && (isSelfHostedRepo || BLOB_ALLOWED_OWNERS.includes(owner))) {
-        spinner.start('Fetching skills...');
-        blobResult = await tryBlobInstall(ownerRepo, {
-          subpath: parsed.subpath,
-          skillFilter: parsed.skillFilter,
-          ref: parsed.ref,
-          getToken: getGitHubToken,
-          includeInternal,
-        });
-        if (!blobResult) {
-          spinner.stop(pc.dim('Falling back to clone...'));
+    // Resolve the source via the shared core. The CLI opts into the GitHub blob
+    // fast-path and maps progress events onto the spinner; resolveSkills owns the
+    // parse/clone/discover/filter logic shared with the programmatic API.
+    const resolved = await resolveSkills(source, {
+      includeInternal,
+      fullDepth: options.fullDepth,
+      tryBlob: true,
+      getToken: getGitHubToken,
+      onProgress: (event) => {
+        switch (event.type) {
+          case 'cloning':
+            spinner.start('Cloning repository...');
+            break;
+          case 'cloned':
+            spinner.stop('Repository cloned');
+            break;
+          case 'discovering':
+            spinner.start('Discovering skills...');
+            break;
+          case 'blob-fetching':
+            spinner.start('Fetching skills...');
+            break;
+          case 'blob-hit':
+            spinner.stop(`Found ${pc.green(event.count)} skill${event.count > 1 ? 's' : ''}`);
+            break;
+          case 'blob-fallback':
+            spinner.stop(pc.dim('Falling back to clone...'));
+            break;
         }
-      }
-
-      if (blobResult) {
-        skills = blobResult.skills;
-        spinner.stop(`Found ${pc.green(skills.length)} skill${skills.length > 1 ? 's' : ''}`);
-      } else {
-        // Blob failed — fall back to git clone
-        spinner.start('Cloning repository...');
-        tempDir = await cloneRepo(parsed.url, parsed.ref);
-        spinner.stop('Repository cloned');
-
-        spinner.start('Discovering skills...');
-        skills = await discoverSkills(tempDir, parsed.subpath, {
-          includeInternal,
-          fullDepth: options.fullDepth,
-        });
-      }
-    } else {
-      // GitLab, git URL, or --full-depth: always clone
-      spinner.start('Cloning repository...');
-      tempDir = await cloneRepo(parsed.url, parsed.ref);
-      spinner.stop('Repository cloned');
-
-      spinner.start('Discovering skills...');
-      skills = await discoverSkills(tempDir, parsed.subpath, {
-        includeInternal,
-        fullDepth: options.fullDepth,
-      });
+      },
+    });
+    if (resolved.kind === 'well-known') {
+      // Well-known sources are dispatched earlier via handleWellKnownSkills.
+      throw new Error('Unexpected well-known source in the git/local install path');
     }
+    const skills: Skill[] = resolved.skills;
+    const blobResult: BlobInstallResult | null = resolved.blobResult ?? null;
+    // Only a cloned repo leaves a temp dir to clean up. Local sources keep their
+    // path (never cleaned) and blob results have no checkout.
+    tempDir = resolved.kind === 'git' ? (resolved.base ?? null) : null;
 
     if (skills.length === 0) {
       spinner.stop(pc.red('No skills found'));

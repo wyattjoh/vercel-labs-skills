@@ -7,6 +7,7 @@ import {
   installGitSkills,
   installWellKnownSkills,
   buildInstallTargets,
+  getLockSource,
 } from './install-core.ts';
 import { parseSource } from './source-parser.ts';
 import { discoverSkills } from './skills.ts';
@@ -115,4 +116,22 @@ it('installs a well-known skill (copy mode)', async () => {
   } finally {
     if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
   }
+});
+
+describe('getLockSource', () => {
+  it('preserves git@ SSH URLs for lock files', () => {
+    expect(getLockSource('git@github.com:owner/repo.git', 'owner/repo')).toBe(
+      'git@github.com:owner/repo.git'
+    );
+  });
+
+  it('preserves ssh:// SSH URLs for lock files', () => {
+    expect(getLockSource('ssh://git@stash.myrepo.com:7999/my/skills.git', 'my/skills')).toBe(
+      'ssh://git@stash.myrepo.com:7999/my/skills.git'
+    );
+  });
+
+  it('keeps normalized owner/repo for non-SSH remotes', () => {
+    expect(getLockSource('https://github.com/owner/repo.git', 'owner/repo')).toBe('owner/repo');
+  });
 });
