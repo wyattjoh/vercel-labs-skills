@@ -351,8 +351,6 @@ description: A test skill
 
   describe('banner', () => {
     it('should include list command in banner', () => {
-      // Blank agent-detection env so the banner is not suppressed when the suite
-      // itself runs inside an agent.
       const result = runCli([], undefined, AGENT_ENV_OVERRIDES);
       expect(result.stdout).toContain('npx skills list');
       expect(result.stdout).toContain('List installed skills');
