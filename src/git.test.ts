@@ -25,9 +25,12 @@ import {
 } from './git.ts';
 
 function createGitClientMock(clone: ReturnType<typeof vi.fn>) {
-  return {
+  // Mirror simple-git's chainable `.env()`, which returns the instance.
+  const client = {
     clone,
+    env: vi.fn(() => client),
   };
+  return client;
 }
 
 function mockExecFileSuccess(stdout = '', stderr = '') {

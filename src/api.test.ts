@@ -92,6 +92,28 @@ describe('install', () => {
     expect(report.results.every((r) => r.success)).toBe(true);
   });
 
+  it('reports entries for every descriptor even when two resolve to the same skill', async () => {
+    writeSkill(join(srcDir, 'skills', 'alpha'), 'alpha', 'First skill');
+    const resolved = await resolve(srcDir);
+    expect(resolved).toHaveLength(1);
+    const bySubpath = resolved[0]!;
+    // A second descriptor for the same skill that matches by name only (no
+    // subpath). It has a distinct dedupe key, so both survive dedupe and must
+    // each produce their own report entry rather than collapsing to one.
+    const byName = { ...bySubpath, subpath: undefined };
+
+    const report = await install({
+      skills: [bySubpath, byName],
+      agents: ['claude-code'],
+      cwd: destDir,
+      mode: 'copy',
+    });
+
+    expect(report.skills).toHaveLength(2);
+    expect(report.results).toHaveLength(2);
+    expect(report.results.every((r) => r.success && r.agent === 'claude-code')).toBe(true);
+  });
+
   it('reports a failed entry when an agent has no global directory', async () => {
     writeSkill(join(srcDir, 'skills', 'alpha'), 'alpha', 'First skill');
     const resolved = await resolve(srcDir);

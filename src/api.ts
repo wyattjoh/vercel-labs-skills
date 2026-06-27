@@ -9,7 +9,9 @@ import {
   type SkillKind,
 } from './install-core.ts';
 import { wellKnownProvider, type WellKnownSkill } from './providers/wellknown.ts';
+import { getSkillDisplayName } from './skills.ts';
 import { getGitHubToken } from './skill-lock.ts';
+import type { BlobSkill } from './blob.ts';
 import type { AgentType, Skill } from './types.ts';
 
 export type { AgentType, Skill } from './types.ts';
@@ -32,8 +34,18 @@ export interface ResolvedSkill {
    * pinned to the commit seen during resolve().
    */
   ref?: string;
-  /** git/local: repo-relative path to the skill, for precise matching. */
+  /**
+   * git/local: repo-relative path to the skill, for precise matching. Set for
+   * both clone- and blob-resolved skills so the resolve→install round trip can
+   * match by path regardless of which path produced the descriptor.
+   */
   subpath?: string;
+  /**
+   * git: whether the source was resolved with full-depth discovery. install()
+   * re-resolves at the same depth so the descriptor matches back; when unset it
+   * can take the blob fast-path (no clone) instead of forcing a full clone.
+   */
+  fullDepth?: boolean;
   /** well-known: install-directory key, for precise matching. */
   installName?: string;
   pluginName?: string;
@@ -44,14 +56,29 @@ export interface ResolveOptions {
   fullDepth?: boolean;
 }
 
-/** Repo-relative path of a discovered skill, using forward slashes. */
+/** Repo-relative path of a clone-resolved skill, using forward slashes. */
 function skillSubpath(base: string, skill: Skill): string | undefined {
   const rel = relative(base, skill.path);
   if (!rel || rel === '.') return undefined;
   return rel.split(sep).join('/');
 }
 
-function toDescriptors(source: string, result: ResolveResult): ResolvedSkill[] {
+/** Repo-relative directory of a blob-resolved skill's SKILL.md, if it has one. */
+function blobSubpath(skill: Skill): string | undefined {
+  if (!('repoPath' in skill)) return undefined;
+  const dir = (skill as BlobSkill).repoPath.split('/').slice(0, -1).join('/');
+  return dir || undefined;
+}
+
+/**
+ * Repo-relative directory of a skill regardless of how it was resolved: a clone
+ * checkout (base + on-disk path) or an in-memory blob snapshot (repoPath).
+ */
+function candidateSubpath(base: string | undefined, skill: Skill): string | undefined {
+  return base ? skillSubpath(base, skill) : blobSubpath(skill);
+}
+
+function toDescriptors(source: string, result: ResolveResult, fullDepth: boolean): ResolvedSkill[] {
   if (result.kind === 'well-known') {
     return result.skills.map((s) => ({
       kind: 'well-known' as const,
@@ -69,8 +96,9 @@ function toDescriptors(source: string, result: ResolveResult): ResolvedSkill[] {
       source,
     };
     if (result.parsed.ref) descriptor.ref = result.parsed.ref;
-    const subpath = result.base ? skillSubpath(result.base, s) : undefined;
+    const subpath = candidateSubpath(result.base, s);
     if (subpath) descriptor.subpath = subpath;
+    if (fullDepth) descriptor.fullDepth = true;
     if (s.pluginName) descriptor.pluginName = s.pluginName;
     return descriptor;
   });
@@ -89,13 +117,14 @@ export async function resolve(
   // Opt into the GitHub blob fast-path so eligible sources resolve without a
   // clone. The descriptors it yields match identically downstream (install()
   // matches by subpath/name, both of which blob results carry).
+  const fullDepth = options.fullDepth ?? false;
   const result = await resolveSkills(source, {
-    fullDepth: options.fullDepth,
+    fullDepth,
     tryBlob: true,
     getToken: getGitHubToken,
   });
   try {
-    return toDescriptors(source, result);
+    return toDescriptors(source, result, fullDepth);
   } finally {
     await result.cleanup();
   }
@@ -141,8 +170,11 @@ function matchGitSkill(
   base: string | undefined,
   skills: Skill[]
 ): Skill | undefined {
-  if (base && descriptor.subpath) {
-    const bySubpath = skills.find((s) => skillSubpath(base, s) === descriptor.subpath);
+  // Prefer a precise subpath match (works for both clone and blob results);
+  // fall back to display name only when the descriptor carries no subpath
+  // (e.g. a root-level skill).
+  if (descriptor.subpath) {
+    const bySubpath = skills.find((s) => candidateSubpath(base, s) === descriptor.subpath);
     if (bySubpath) return bySubpath;
   }
   return skills.find((s) => s.name === descriptor.name);
@@ -229,15 +261,20 @@ export async function install(options: InstallOptions): Promise<InstallReport> {
   const results: InstallResultEntry[] = [];
 
   for (const [source, descriptors] of groups) {
-    // Re-resolve with fullDepth: true so that descriptors produced by a
-    // resolve() call with fullDepth can be matched back. Broadening here is safe
-    // because each descriptor is matched narrowly by subpath/installName, not
-    // by position or list order. fullDepth also forces a clone (the blob
-    // fast-path is skipped for full-depth), which is what we want here: every
-    // descriptor needs an on-disk skill to match and install against.
+    // Re-resolve at the same discovery depth the descriptors were produced with
+    // so they match back. If any descriptor in the group used full-depth, widen
+    // the whole group to full-depth (safe: matching is narrow, by subpath/name,
+    // not by position or list order). Otherwise opt into the blob fast-path so
+    // eligible GitHub sources install without a clone — blob-resolved skills
+    // carry their files in memory and match by the subpath recorded at resolve.
+    const groupFullDepth = descriptors.some((d) => d.fullDepth);
     let result: ResolveResult;
     try {
-      result = await resolveSkills(source, { fullDepth: true });
+      result = await resolveSkills(source, {
+        fullDepth: groupFullDepth,
+        tryBlob: true,
+        getToken: getGitHubToken,
+      });
     } catch (err) {
       // A source that cannot be resolved fails every descriptor for that source
       // rather than aborting the whole install. Keeps the per-entry error model
@@ -258,23 +295,23 @@ export async function install(options: InstallOptions): Promise<InstallReport> {
     }
     try {
       if (result.kind === 'well-known') {
-        // Two descriptors from the same source sharing the same installName would
-        // collapse to one map key here (accepted, narrow limitation; precise
-        // matching is by installName/name).
-        const selected: WellKnownSkill[] = [];
-        const descByName = new Map<string, ResolvedSkill>();
+        // Install each matched skill once (deduped by installName), but keep one
+        // matched record per descriptor so every descriptor — even two that
+        // resolve to the same skill — gets its own report entries.
+        const selectedByKey = new Map<string, WellKnownSkill>();
+        const matched: Array<{ descriptor: ResolvedSkill; key: string }> = [];
         for (const d of descriptors) {
           const match = matchWellKnownSkill(d, result.skills);
           if (!match) {
             results.push(...toEntries(d, undefined, [], agents));
             continue;
           }
-          selected.push(match);
-          descByName.set(match.installName, d);
+          selectedByKey.set(match.installName, match);
+          matched.push({ descriptor: d, key: match.installName });
         }
-        if (selected.length > 0) {
+        if (selectedByKey.size > 0) {
           const { results: coreResults } = await installWellKnownSkills({
-            skills: selected,
+            skills: [...selectedByKey.values()],
             agents,
             // Mirror the CLI: derive the lock sourceIdentifier via
             // wellKnownProvider.getSourceIdentifier (returns the bare hostname)
@@ -284,37 +321,40 @@ export async function install(options: InstallOptions): Promise<InstallReport> {
             cwd,
             mode,
           });
-          for (const [installName, d] of descByName) {
-            results.push(...toEntries(d, installName, coreResults, agents));
+          for (const { descriptor, key } of matched) {
+            results.push(...toEntries(descriptor, key, coreResults, agents));
           }
         }
       } else {
-        // Two descriptors from the same source sharing the same display name would
-        // collapse to one map key here (accepted, narrow limitation; precise
-        // matching is by subpath/name).
-        const selected: Skill[] = [];
-        const descByDisplay = new Map<string, ResolvedSkill>();
+        // Install each matched skill once (deduped by display name), but keep one
+        // matched record per descriptor. The key is the core's display name
+        // (getSkillDisplayName) so toEntries() filters coreResults correctly even
+        // when a skill's frontmatter name is empty.
+        const selectedByKey = new Map<string, Skill>();
+        const matched: Array<{ descriptor: ResolvedSkill; key: string }> = [];
         for (const d of descriptors) {
           const match = matchGitSkill(d, result.base, result.skills);
           if (!match) {
             results.push(...toEntries(d, undefined, [], agents));
             continue;
           }
-          selected.push(match);
-          descByDisplay.set(match.name, d);
+          const key = getSkillDisplayName(match);
+          selectedByKey.set(key, match);
+          matched.push({ descriptor: d, key });
         }
-        if (selected.length > 0) {
+        if (selectedByKey.size > 0) {
           const { results: coreResults } = await installGitSkills({
             parsed: result.parsed,
-            skills: selected,
+            skills: [...selectedByKey.values()],
             base: result.base,
             targets: buildInstallTargets(agents, [undefined]),
             global: installGlobally,
             cwd,
             mode,
+            blobResult: result.blobResult ?? null,
           });
-          for (const [display, d] of descByDisplay) {
-            results.push(...toEntries(d, display, coreResults, agents));
+          for (const { descriptor, key } of matched) {
+            results.push(...toEntries(descriptor, key, coreResults, agents));
           }
         }
       }
