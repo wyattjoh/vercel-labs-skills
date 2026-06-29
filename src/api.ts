@@ -8,7 +8,6 @@ import {
   type SkillKind,
 } from './install-core.ts';
 import { wellKnownProvider } from './providers/wellknown.ts';
-import { getSkillDisplayName } from './skills.ts';
 import { getGitHubToken } from './skill-lock.ts';
 import type { AgentType, Skill } from './types.ts';
 
@@ -45,12 +44,23 @@ export interface ResolveOptions {
    * blob fast-path. Set to true to discover every nested skill in a repo.
    */
   fullDepth?: boolean;
+  /**
+   * Include skills marked `metadata.internal` in the result. Defaults to false
+   * (or true when the source carries an `@skill` selector that names one). Set
+   * to true to surface internal skills for selection, e.g. in a skill browser.
+   */
+  includeInternal?: boolean;
 }
 
 /**
  * How a skill's files are placed into an agent's skills directory.
  * - `symlink`: link to a shared canonical copy (the default).
  * - `copy`: write standalone copies of the files.
+ *
+ * Declared here (rather than re-exported) to keep internal modules out of the
+ * published types. Must stay structurally identical to `InstallMode` in
+ * `installer.ts`, which is the source of truth; the values are passed straight
+ * through to it.
  */
 export type InstallMode = 'symlink' | 'copy';
 
@@ -116,9 +126,12 @@ export interface InstallReport {
  * in-memory blob snapshot) the skills were resolved from, so {@link install}
  * writes those exact bytes without re-fetching the source.
  *
- * Lifecycle: {@link install} releases the underlying checkout when it finishes,
- * so a handle is single-use for remote sources. Call {@link cleanup} directly
- * for the resolve-but-don't-install case; both are safe to call more than once.
+ * Lifecycle: {@link install} releases the underlying checkout when it finishes.
+ * A handle backed by a freshly cloned repo is therefore single-use, and a second
+ * {@link install} on it throws. Handles whose bytes stay available (local paths,
+ * blob snapshots, well-known sources) can be installed more than once. Call
+ * {@link cleanup} directly for the resolve-but-don't-install case; both
+ * {@link cleanup} and a reusable {@link install} are safe to call repeatedly.
  */
 export interface ResolveHandle {
   /** Read-only display metadata for the resolved skills, for preview/selection. */
@@ -168,6 +181,7 @@ export async function resolve(
   // clone; install() handles a blob snapshot and a clone identically.
   const result = await resolveSkills(source, {
     fullDepth: options.fullDepth ?? false,
+    ...(options.includeInternal !== undefined && { includeInternal: options.includeInternal }),
     tryBlob: true,
     getToken: getGitHubToken,
   });
@@ -200,6 +214,22 @@ function createHandle(source: string, result: ResolveResult): ResolveHandle {
     await result.cleanup();
   }
 
+  // Only a freshly cloned repo has a checkout that install() deletes; local,
+  // blob-snapshot, and well-known sources keep their bytes, so they stay
+  // reusable. Guard reuse of clone-backed handles with a clear error instead of
+  // letting install() fail obscurely against a deleted temp dir.
+  const releasesCheckout = result.kind === 'git' && !!result.base && !result.blobResult;
+  let consumed = false;
+  function guardedInstall(run: () => Promise<InstallReport>): Promise<InstallReport> {
+    if (consumed) {
+      return Promise.reject(
+        new Error('This resolve handle has already been consumed; call resolve() again to install.')
+      );
+    }
+    if (releasesCheckout) consumed = true;
+    return withCleanup(cleanup, run);
+  }
+
   if (result.kind === 'well-known') {
     const pairs: ResolvedWellKnownPair[] = result.skills.map((skill) => ({
       descriptor: describeSkill('well-known', skill.name, skill.description, descriptorSource),
@@ -208,7 +238,7 @@ function createHandle(source: string, result: ResolveResult): ResolveHandle {
     return {
       skills: pairs.map((p) => p.descriptor),
       cleanup,
-      install: (options) => withCleanup(cleanup, () => installWellKnown(result, pairs, options)),
+      install: (options) => guardedInstall(() => installWellKnown(result, pairs, options)),
     };
   }
 
@@ -225,7 +255,7 @@ function createHandle(source: string, result: ResolveResult): ResolveHandle {
   return {
     skills: pairs.map((p) => p.descriptor),
     cleanup,
-    install: (options) => withCleanup(cleanup, () => installGit(result, pairs, options)),
+    install: (options) => guardedInstall(() => installGit(result, pairs, options)),
   };
 }
 
@@ -309,12 +339,9 @@ async function installGit(
     blobResult: result.blobResult ?? null,
   });
 
-  const descriptorByName = new Map<string, ResolvedSkill>();
-  for (const { descriptor, skill } of selected) {
-    descriptorByName.set(getSkillDisplayName(skill), descriptor);
-  }
-
-  const results = coreResults.map((r) => toEntry(r, descriptorByName.get(r.skill)!));
+  // Correlate each result to its descriptor by skillIndex (the position in the
+  // `skills` array we passed) rather than by display name.
+  const results = coreResults.map((r) => toEntry(r, selected[r.skillIndex]!.descriptor));
   return { skills: selected.map((p) => p.descriptor), results };
 }
 
@@ -342,11 +369,6 @@ async function installWellKnown(
     mode,
   });
 
-  const descriptorByName = new Map<string, ResolvedSkill>();
-  for (const { descriptor, skill } of selected) {
-    descriptorByName.set(skill.installName, descriptor);
-  }
-
-  const results = coreResults.map((r) => toEntry(r, descriptorByName.get(r.skill)!));
+  const results = coreResults.map((r) => toEntry(r, selected[r.skillIndex]!.descriptor));
   return { skills: selected.map((p) => p.descriptor), results };
 }

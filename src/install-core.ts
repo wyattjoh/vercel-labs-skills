@@ -221,7 +221,14 @@ export async function resolveSkills(
 }
 
 export interface CoreInstallResult {
+  /** Display name of the installed skill. */
   skill: string;
+  /**
+   * Index of this skill in the `skills` array passed to the installer. Lets
+   * callers correlate a result back to the exact input skill by position rather
+   * than by display name, decoupling the join from name-uniqueness guarantees.
+   */
+  skillIndex: number;
   agent: string;
   agentType: AgentType;
   subagent?: string;
@@ -266,7 +273,8 @@ export async function installGitSkills(
 
   const results: CoreInstallResult[] = [];
 
-  for (const skill of selectedSkills) {
+  for (let skillIndex = 0; skillIndex < selectedSkills.length; skillIndex++) {
+    const skill = selectedSkills[skillIndex]!;
     for (const target of targets) {
       const { agent, subagent } = target;
       let result;
@@ -293,6 +301,7 @@ export async function installGitSkills(
       }
       results.push({
         skill: getSkillDisplayName(skill),
+        skillIndex,
         agent: targetDisplayName(target),
         agentType: agent,
         subagent,
@@ -426,7 +435,8 @@ export async function installWellKnownSkills(
   } = args;
 
   const results: CoreInstallResult[] = [];
-  for (const skill of selectedSkills) {
+  for (let skillIndex = 0; skillIndex < selectedSkills.length; skillIndex++) {
+    const skill = selectedSkills[skillIndex]!;
     for (const agent of targetAgents) {
       const result = await installWellKnownSkillForAgent(skill, agent, {
         global: installGlobally,
@@ -435,6 +445,7 @@ export async function installWellKnownSkills(
       });
       results.push({
         skill: skill.installName,
+        skillIndex,
         agent: agents[agent].displayName,
         agentType: agent,
         ...result,

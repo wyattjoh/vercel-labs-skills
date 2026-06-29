@@ -190,6 +190,26 @@ describe('install', () => {
     // Display metadata is plain data and survives cleanup.
     expect(handle.skills[0]!.name).toBe('alpha');
   });
+
+  it('maps every result entry to its own resolved descriptor', async () => {
+    writeSkill(join(srcDir, 'skills', 'alpha'), 'alpha', 'First skill');
+    writeSkill(join(srcDir, 'skills', 'beta'), 'beta', 'Second skill');
+    const handle = await resolve(srcDir);
+
+    const report = await install(handle, {
+      agents: ['claude-code'],
+      cwd: destDir,
+      mode: 'copy',
+    });
+
+    // Each result's descriptor is the exact handle descriptor for that skill
+    // (the index-based correlation), not a name-keyed lookup.
+    expect(report.results).toHaveLength(2);
+    for (const r of report.results) {
+      const match = handle.skills.find((s) => s.name === r.skill.name);
+      expect(r.skill).toBe(match);
+    }
+  });
 });
 
 describe('well-known install path', () => {
@@ -299,6 +319,28 @@ describe('install reads from the live checkout', () => {
     expect(installed).toContain('description: v1');
     expect(installed).not.toContain('description: v2');
   }, 30000); // real git clone over the local transport; generous under parallel load
+
+  it('throws on a second install of a clone-backed handle', async () => {
+    git(['init', '-q', '--bare', '--initial-branch=main'], bare);
+    git(['init', '-q', '--initial-branch=main'], work);
+    git(['config', 'user.email', 't@e.st'], work);
+    git(['config', 'user.name', 'Test'], work);
+    git(['remote', 'add', 'origin', bare], work);
+    writeSkill(join(work, 'skills', 'alpha'), 'alpha', 'v1');
+    git(['add', '.'], work);
+    git(['commit', '-q', '-m', 'v1'], work);
+    git(['push', '-q', 'origin', 'main'], work);
+
+    const handle = await resolve(`file://${bare}`);
+    const first = await install(handle, { agents: ['claude-code'], cwd: dest, mode: 'copy' });
+    expect(first.results.every((r) => r.success)).toBe(true);
+
+    // The clone's temp dir was released after the first install, so reusing the
+    // handle must fail loudly rather than installing nothing or stale bytes.
+    await expect(
+      install(handle, { agents: ['claude-code'], cwd: dest, mode: 'copy' })
+    ).rejects.toThrow(/already been consumed/);
+  }, 30000);
 });
 
 describe('eve subagents', () => {
